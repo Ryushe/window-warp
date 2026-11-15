@@ -1200,6 +1200,21 @@ test("unreadable store prevents capture and restore failures are shown per app",
     assert.equal(e.document.querySelector("#cancel-restore").hidden,true);
 });
 
+test("browser sync shortcut keeps a workspace draft and opens its browser actions", async () => {
+    const e=await editor({profiles:[profile("a","Research")]});
+    await e.click('[data-action="edit"]');
+    e.input("#workspace-name","Unsaved draft");
+    let requested=0;
+    e.window.addEventListener("warp-browser-sync-request",()=>requested++);
+    e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"sync-browser"}}));
+    await tick(); await tick();
+    assert.equal(requested,1);
+    assert.equal(e.document.querySelector("#workspace-library").hidden,false);
+    assert.equal(e.document.querySelector("#workspace-draft-banner").hidden,false);
+    await e.click("#workspace-resume-draft");
+    assert.equal(e.document.querySelector("#workspace-name").value,"Unsaved draft");
+});
+
 test("workspace hotkey prompts before replacing an existing draft", async () => {
     const e = await editor({profiles:[profile("a","Research")]});
     const request = {action:"update-workspace",capture:{profile:profile("new","New workspace"),suggestedId:"a"}};

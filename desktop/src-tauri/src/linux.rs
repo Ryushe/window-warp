@@ -560,6 +560,7 @@ fn owns_shortcut(script: &str, id: &str) -> bool {
             "open-editor",
             "open-workspaces",
             "update-workspace",
+            "sync-browser",
         ]
         .iter()
         .any(|action| id.starts_with(&format!("window-warp-{action}-"))),

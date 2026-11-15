@@ -27,6 +27,7 @@ export async function testChromium({output,marker,invoke,until,checks,report,eva
     let browserSocket, workerSocket, popupSocket;
     const sockets=[];
     const errors=[];
+    let phase="launch Chromium";
     async function connect(target) {
         const socket=new WebSocket(target); sockets.push(socket);
         await new Promise((resolve,reject)=>{socket.addEventListener("open",resolve,{once:true});socket.addEventListener("error",reject,{once:true});});
@@ -41,12 +42,14 @@ export async function testChromium({output,marker,invoke,until,checks,report,eva
         const port=Number(lines[0]); browserSocket=await connect(`ws://127.0.0.1:${port}${lines[1]}`);
         // Chrome requires Developer mode for unpacked extensions after reload.
         // Configure only the disposable test profile through Chrome's own API.
+        phase="enable extension developer mode";
         const settingsTarget=await browserSocket.call("Target.createTarget",{url:"chrome://extensions/"});
         const settings=await until(async()=>(await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(value=>value.id===settingsTarget.targetId),Boolean,"owned Chromium extensions settings",30000);
         const settingsSocket=await connect(settings.webSocketDebuggerUrl);
         await until(()=>settingsSocket.evaluate("typeof chrome.developerPrivate?.updateProfileConfiguration === 'function'"),Boolean,"Chromium extension settings API",30000);
         await settingsSocket.evaluate("chrome.developerPrivate.updateProfileConfiguration({inDeveloperMode:true})");
         await browserSocket.call("Target.closeTarget",{targetId:settingsTarget.targetId});
+        phase="find the owned Chromium window and extension";
         const nativeWindow=await until(async()=>(await invoke("get_windows")).find(window=>window.pid===child.pid && window.title.includes(marker)),Boolean,"owned Chromium window",60000);
         const worker=await until(async()=>{
             const all=await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
@@ -67,12 +70,14 @@ export async function testChromium({output,marker,invoke,until,checks,report,eva
         const managed=await workerSocket.evaluate("fetch(chrome.runtime.getURL('warp-managed.json')).then(response=>response.json())");
         assert.ok(managed?.id,"The loaded extension must read its managed-folder identity");
         fs.writeFileSync(manifestFile,newestManifest);
+        phase="pair the old extension";
         await workerSocket.evaluate(`polling=true; chrome.storage.local.set(${JSON.stringify({enabled:true,pairing:bridge.pairingCode,profilePath,profileName:"Owned fixture"})})`);
         const updateStatus=await workerSocket.evaluate("snapshot('poll')");
         assert.equal(updateStatus.extensionVersion,JSON.parse(newestManifest).version,JSON.stringify(updateStatus));
         await workerSocket.evaluate("setTimeout(()=>{polling=false;poll()},100); true");
         // Chrome may leave a reloaded MV3 service worker idle until a popup opens.
         await new Promise(resolve=>setTimeout(resolve,2000));
+        phase="reload the managed extension";
         const wakePopup=await browserSocket.call("Target.createTarget",{url:`chrome-extension://${extensionId}/popup.html`,background:true});
         workerSocket=await until(async()=>{
             const all=await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
@@ -101,6 +106,7 @@ export async function testChromium({output,marker,invoke,until,checks,report,eva
             throw new Error(`${error}; popup: ${JSON.stringify(view)}; extension: ${JSON.stringify(details)}`);
         }
         checks.push("managed Chromium extension reloads itself after Window Warp prepares a newer version");
+        phase="exercise the Chromium popup and sync flows";
         assert.equal((await invoke("get_workspaces")).profiles.length,0);
         await until(()=>popupSocket.evaluate("document.querySelector('#connection').checked && document.querySelector('#status').textContent.includes('Connected') && !document.querySelector('#connection').disabled"),Boolean,"initial extension connection finishes",15000);
         await popupSocket.evaluate("document.querySelector('#connection').click(); true");
@@ -130,6 +136,7 @@ export async function testChromium({output,marker,invoke,until,checks,report,eva
         assert.equal((await invoke("get_workspaces")).profiles.length,0);
         checks.push("the real Chromium popup pairs and saves a standalone browser without a workspace");
 
+        await until(()=>popupSocket.evaluate("document.querySelector('#save-browser-form').hidden && !document.querySelector('#live').disabled"),Boolean,"browser save finishes in the popup",15000);
         await popupSocket.evaluate("document.querySelector('#live').click(); true");
         await until(()=>popupSocket.evaluate("chrome.storage.local.get('liveSharing').then(value=>value.liveSharing && !document.querySelector('#live').disabled)"),Boolean,"standalone browser live sharing",10000);
         const savedWindowId=await workerSocket.evaluate("chrome.windows.getAll({populate:true,windowTypes:['normal']}).then(windows=>windows.find(w=>!w.incognito && w.tabs.some(t=>t.url.includes('/one'))).id)");
@@ -145,13 +152,15 @@ export async function testChromium({output,marker,invoke,until,checks,report,eva
         await until(()=>popupSocket.evaluate("chrome.storage.local.get('liveSharing').then(value=>!value.liveSharing && !document.querySelector('#live').disabled)"),Boolean,"turn standalone live sharing off",10000);
         const replacementUrl=`http://127.0.0.1:${pages.address().port}/replacement`;
         const replacementTab=await workerSocket.evaluate(`chrome.tabs.create({windowId:${savedWindowId},url:${JSON.stringify(replacementUrl)},active:false})`);
-        await popupSocket.evaluate("document.querySelector('#sync-elsewhere').click(); true");
-        await until(()=>popupSocket.evaluate("!document.querySelector('#chooser').hidden && document.querySelector('#target-destination').options.length>1"),Boolean,"choose an existing saved browser",10000);
-        await popupSocket.evaluate(`document.querySelector('#target-destination').value=${JSON.stringify('saved:'+savedBrowser.profiles[0].id)}; document.querySelector('#target-destination').dispatchEvent(new Event('change',{bubbles:true})); document.querySelector('#chooser-review').click(); true`);
+        await popupSocket.evaluate("document.querySelector('#saved-browser-list .row-sync').click(); true");
         await until(()=>popupSocket.evaluate("!document.querySelector('#chooser-confirm').hidden"),Boolean,"replacement confirmation",10000);
         assert.equal((await invoke('get_saved_browsers')).profiles[0].items[0].browser.tabs.length,2,'saved tabs stay intact until replacement is confirmed');
         await popupSocket.evaluate("document.querySelector('#chooser-confirm-button').click(); true");
-        await until(()=>invoke('get_saved_browsers'),store=>store.profiles.length===1 && store.profiles[0].items[0].browser.tabs.some(t=>t.url===replacementUrl),'replace one saved browser after confirmation',30000);
+        await until(async()=>{
+            const feedback=await popupSocket.evaluate("document.querySelector('#chooser-feedback').classList.contains('error') ? document.querySelector('#chooser-feedback').textContent : ''");
+            if(feedback) throw new Error(`Sync confirmation failed: ${feedback}`);
+            return invoke('get_saved_browsers');
+        },store=>store.profiles.length===1 && store.profiles[0].items[0].browser.tabs.some(t=>t.url===replacementUrl),'replace one saved browser after confirmation',30000);
         const refreshUrl=`http://127.0.0.1:${pages.address().port}/automatic-saved-refresh`;
         const refreshTab=await workerSocket.evaluate(`chrome.tabs.create({windowId:${savedWindowId},url:${JSON.stringify(refreshUrl)},active:false})`);
         const refreshedSaved=await invoke('refresh_saved_browser',{id:savedBrowser.profiles[0].id});
@@ -159,8 +168,20 @@ export async function testChromium({output,marker,invoke,until,checks,report,eva
         assert.ok(refreshedSaved.profile.items[0].browser.tabs.some(tab=>tab.url===refreshUrl));
         await workerSocket.evaluate(`chrome.tabs.remove(${refreshTab.id})`);
         checks.push('a saved browser refreshes its URLs automatically from its identified live window');
-        await workerSocket.evaluate(`chrome.tabs.remove(${replacementTab.id})`);
         checks.push("an existing saved browser is replaced only after explicit confirmation");
+
+        const browserSyncShortcuts=await invoke('get_config');
+        for (const binding of browserSyncShortcuts.bindings) binding.enabled=['sync-browser','toggle-pause'].includes(binding.action);
+        await invoke('save_config',{config:browserSyncShortcuts});
+        await invoke('set_enabled',{enabled:true});
+        await focusFixture();
+        await native('press',{key:0x85}); // Ctrl+Alt+Shift+F22 in the isolated fixture.
+        await wait("!document.querySelector('#workspaces-page').hidden && !document.querySelector('#workspace-library').hidden && document.querySelector('.saved-browser-card [data-action=sync]')",'saved browser sync shortcut',30000);
+        await click('.saved-browser-card [data-action=sync]');
+        await wait("document.querySelector('#saved-browser-status').textContent.includes('Synced Owned saved browser')",'saved browser sync completes',45000);
+        await invoke('set_enabled',{enabled:false});
+        checks.push('the saved browser shortcut opens the sync action and syncs its identified window');
+        await workerSocket.evaluate(`chrome.tabs.remove(${replacementTab.id})`);
 
         await click('#show-settings');
         await popupSocket.evaluate("document.querySelector('#workspaces-tab').click(); true");
@@ -402,8 +423,8 @@ export async function testChromium({output,marker,invoke,until,checks,report,eva
         await click('#show-workspaces');
         await wait("document.querySelector('.saved-browser-card [data-action=add]') !== null",'saved browser displayed',30000);
         await click('.saved-browser-card [data-action=add]');
-        await wait("[...document.querySelectorAll('.saved-browser-popover button')].some(button=>button.textContent==='Two owned browser windows')",'workspace chooser shown',30000);
-        await evaluate("[...document.querySelectorAll('.saved-browser-popover button')].find(button=>button.textContent==='Two owned browser windows').click()");
+        await wait("[...document.querySelectorAll('.saved-browser-popover:not([hidden]) button')].some(button=>button.textContent==='Two owned browser windows')",'workspace chooser shown',30000);
+        await evaluate("[...document.querySelectorAll('.saved-browser-popover:not([hidden]) button')].find(button=>button.textContent==='Two owned browser windows').click()");
         await wait("document.querySelector('#saved-browser-destination').open && document.querySelectorAll('#saved-browser-targets input').length === 2",'browser destination dialog ready',30000);
         assert.equal(await evaluate("document.querySelectorAll('#saved-browser-targets input').length"),2);
         const sourceUrls=await evaluate("[...document.querySelectorAll('#saved-browser-source-content .saved-browser-urls li')].map(item=>item.textContent)");
@@ -418,9 +439,10 @@ export async function testChromium({output,marker,invoke,until,checks,report,eva
         assert.equal(new Set(afterTabs).size,afterTabs.length,'appending deduplicates exact URLs');
         assert.deepEqual(appended.profiles.find(profile=>profile.id===both.id).items[0].browser.tabs.map(tab=>tab.url),firstTabs,'the other browser stays unchanged');
         checks.push('the destination dialog appends unique saved tabs to the chosen browser');
+        await wait("!document.querySelector('#saved-browser-destination').open",'append dialog closes',30000);
         await click('.saved-browser-card [data-action=add]');
-        await wait("[...document.querySelectorAll('.saved-browser-popover button')].some(button=>button.textContent==='Two owned browser windows')",'workspace chooser shown again',30000);
-        await evaluate("[...document.querySelectorAll('.saved-browser-popover button')].find(button=>button.textContent==='Two owned browser windows').click()");
+        await wait("[...document.querySelectorAll('.saved-browser-popover:not([hidden]) button')].some(button=>button.textContent==='Two owned browser windows')",'workspace chooser shown again',30000);
+        await evaluate("[...document.querySelectorAll('.saved-browser-popover:not([hidden]) button')].find(button=>button.textContent==='Two owned browser windows').click()");
         await wait("document.querySelector('#saved-browser-destination').open && document.querySelectorAll('#saved-browser-targets input').length === 2",'replacement dialog ready',30000);
         const replacementUrls=await evaluate("[...document.querySelectorAll('#saved-browser-source-content .saved-browser-urls li')].map(item=>item.textContent)");
         await evaluate("document.querySelectorAll('#saved-browser-targets input')[0].click()");
@@ -436,7 +458,7 @@ export async function testChromium({output,marker,invoke,until,checks,report,eva
         assert.deepEqual(replaced.profiles.find(profile=>profile.id===both.id).items[1].browser.tabs.map(tab=>tab.url),afterTabs,'replacement does not change the other browser');
         checks.push('Ctrl+Shift+R replaces only the selected browser tabs');
         report.chromium={ownedProfile:true,tabCount:item.browser.tabs.length};
-    } catch(error) {errors.push(error);}
+    } catch(error) {errors.push(new Error(`${phase}: ${error.stack || error}`));}
     finally {
         if(browserSocket) {try {await browserSocket.call("Browser.close");} catch {}}
         for(const connection of sockets) try {connection.socket.close();} catch {}

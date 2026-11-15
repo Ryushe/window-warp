@@ -94,6 +94,11 @@ with tempfile.TemporaryDirectory(prefix="warp-quick-e2e-") as temporary, (output
         subprocess.run(["qdbus", "org.kde.kglobalaccel", "/component/kwin", "org.kde.kglobalaccel.Component.invokeShortcut", "window-warp-open-editor-0-Ctrl-Alt-Shift-F19"], check=True)
         quick = wait(find_quick, "quick popup")
         wait(lambda: evaluate("return document.querySelector('#quick-app')?.textContent"), "popup app name")
+        viewport = evaluate("return {width: window.innerWidth, height: window.innerHeight}")
+        report["geometry"] = evaluate("return {inner:[innerWidth,innerHeight],outer:[outerWidth,outerHeight],screen:[screen.width,screen.height],document:[document.documentElement.clientHeight,document.documentElement.scrollHeight],body:[document.body.clientHeight,document.body.scrollHeight],bodyMinHeight:getComputedStyle(document.body).minHeight,sheetMinHeight:getComputedStyle(document.querySelector('.quick-sheet')).minHeight}")
+        report["windowRect"] = request("GET", f"/session/{session}/window/rect")
+        assert 300 <= viewport["width"] <= 600 and 300 <= viewport["height"] <= 560, f"Quick popup has unexpected viewport size: {viewport}"
+        checks.append(f"quick popup has bounded viewport {viewport['width']}x{viewport['height']}")
         with Input() as keys:
             keys.key(46, True); keys.key(46, False)  # C
             wait(lambda: evaluate("return document.querySelector('#quick-entry').value === 'Alt+C'"), "plain key and default modifier")
@@ -115,6 +120,13 @@ with tempfile.TemporaryDirectory(prefix="warp-quick-e2e-") as temporary, (output
         found = wait(lambda: (value if (value := invoke('get_config'))['bindings'][4].get('appMatches') else None), "discovery persistence")
         assert owned["appId"].lower() in [name.lower() for name in found["bindings"][4]["appMatches"]]
         checks.append("real KDE editor discovers and saves an owned open-window identifier")
+        found["bindings"].append({"label":"browser sync","shortcut":"Ctrl+Alt+Shift+F17","action":"sync-browser","enabled":True})
+        invoke("save_config", {"config":found})
+        active_bindings = [binding for binding in found["bindings"] if binding["action"] != "toggle-pause"]
+        sync_index = next(index for index, binding in enumerate(active_bindings) if binding["action"] == "sync-browser")
+        subprocess.run(["qdbus", "org.kde.kglobalaccel", "/component/kwin", "org.kde.kglobalaccel.Component.invokeShortcut", f"window-warp-sync-browser-{sync_index}-Ctrl-Alt-Shift-F17"], check=True)
+        wait(lambda: evaluate("return !document.querySelector('#workspaces-page').hidden && !document.querySelector('#workspace-library').hidden && document.activeElement?.id === 'saved-browsers-heading'"), "browser sync shortcut")
+        checks.append("KDE shortcut opens the saved browser sync actions")
         report["passed"] = True
     except Exception as error:
         report["error"] = repr(error)

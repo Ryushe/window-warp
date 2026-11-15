@@ -1742,6 +1742,7 @@
         if (request.action === "open-workspaces" && request.capturing) inlineStatus("#workspace-status", "Capturing…");
         else if (["update-workspace", "workspace-capture-failed"].includes(request.action)) inlineStatus("#workspace-status", "");
         if (working) {
+            if (request.action === "sync-browser") inlineStatus("#workspace-status", "Finish the current operation, then try the browser sync shortcut again.", true);
             if (["update-workspace", "workspace-capture-failed"].includes(request.action) && (!queuedWorkspaceRequest || (request.captureId || 0) >= (queuedWorkspaceRequest.captureId || 0))) queuedWorkspaceRequest = request;
             return;
         }
@@ -1758,6 +1759,15 @@
                 select("#workspace-capture-pending-message").textContent = "Capture failed. Press the shortcut to try again.";
                 select("#workspace-capture-pending").hidden = !!draft;
                 say(request.error || "Could not capture the workspace.", true);
+                return;
+            }
+            if (request.action === "sync-browser") {
+                if (selectingWorkspaceItems) {
+                    inlineStatus("#workspace-status", "Finish selecting items before syncing a browser.", true);
+                    return;
+                }
+                displayWorkspaceSurface("library");
+                focusWhenReady(() => window.dispatchEvent(new window.CustomEvent("warp-browser-sync-request")));
                 return;
             }
             if (request.action !== "update-workspace") {

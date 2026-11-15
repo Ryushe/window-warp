@@ -29,7 +29,8 @@ function actionSummary(action) {
         "toggle-pause": "Pause or resume",
         "open-editor": "Edit this app",
         "open-workspaces": "Browse workspaces",
-        "update-workspace": "Capture workspace"
+        "update-workspace": "Capture workspace",
+        "sync-browser": "Sync a saved browser"
     }[name] || "Action";
 }
 function themeStorage() {

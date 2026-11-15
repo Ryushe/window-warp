@@ -28,11 +28,29 @@
 
 - Give repeated copies of the same saved browser distinct stable workspace
   identities so live sync can identify each one without guessing. Until then,
-  use Sync elsewhere to choose the intended window for a one-time update.
+  use the workspace's sync button to choose the intended window for a one-time update.
 - Explore optional shared sync between a saved browser tab set and its copy in
   a workspace, so tab changes can update both. Decide how the two are linked,
   how conflicting edits are resolved, and how live updates and unlinking work
   before implementing it.
+
+## Workspace launcher and sync shortcuts
+
+- Add a dedicated workspace opener popup with keyboard navigation. Explore a
+  configurable hold-to-open radial of favorite workspaces, with the full list
+  available when there are more entries than fit. Reuse the single Windows
+  hook and the existing KDE physical-key path; test tap, hold, cancel, pause,
+  recording, and conflicting shortcuts on both platforms.
+- The separately assignable workspace capture and saved-browser sync shortcuts
+  open reviewed actions; existing configurations can add the new browser
+  action in Shortcuts. Explore an optional single-press/double-press binding
+  only if it keeps both actions predictable and accessible. Verify physical
+  Win-key behavior on Windows and mixed scaling on KDE.
+
+## KDE quick popup size
+
+- The KDE popup now retains its requested size in a private KWin session on
+  Nebula. Verify on other Plasma versions, scaling settings, and window rules.
 
 ## Browser extension scale
 

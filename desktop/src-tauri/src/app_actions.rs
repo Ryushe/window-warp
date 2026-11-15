@@ -45,7 +45,7 @@ fn focused_window(app: &AppHandle) -> Result<Option<crate::workspaces::WindowInf
 pub fn is_control(action: &str) -> bool {
     matches!(
         action,
-        "toggle-pause" | "open-editor" | "open-workspaces" | "update-workspace"
+        "toggle-pause" | "open-editor" | "open-workspaces" | "update-workspace" | "sync-browser"
     )
 }
 
@@ -316,7 +316,7 @@ fn run(app: &AppHandle, action: &str) -> Result<(), String> {
             app.emit("quick-edit", payload).map_err(|e| e.to_string())?;
             return Ok(());
         }
-        "open-workspaces" => json!({"action":action}),
+        "open-workspaces" | "sync-browser" => json!({"action":action}),
         _ => return Err("Unknown application shortcut.".into()),
     };
     *app.state::<crate::Runtime>()

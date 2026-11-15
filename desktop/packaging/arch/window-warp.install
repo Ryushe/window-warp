@@ -1,0 +1,20 @@
+post_install() {
+    /usr/lib/window-warp/kwin-companion-manager reconcile
+}
+
+post_upgrade() {
+    /usr/lib/window-warp/kwin-companion-manager reconcile
+}
+
+pre_remove() {
+    /usr/lib/window-warp/kwin-companion-manager deactivate
+}
+
+post_remove() {
+    if [[ -d /run/window-warp && ! -L /run/window-warp ]]; then
+        [[ ! -L /run/window-warp/lock ]] || return 1
+        exec 9>>/run/window-warp/lock
+        /usr/bin/flock -x 9 || return 1
+        /usr/bin/rmdir -- /run/window-warp/updating 2>/dev/null || true
+    fi
+}

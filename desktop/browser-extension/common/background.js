@@ -2,6 +2,7 @@
 const api = globalThis.browser || globalThis.chrome;
 const firefox = api.runtime.getURL("").startsWith("moz-extension:");
 const alarmPeriod = firefox ? 0.1 : 0.5;
+const bridgePort = "43871";
 let pending;
 let pollTimer;
 let liveEnabled = false;
@@ -54,20 +55,20 @@ async function snapshotRequest(action, options) {
     const settings = await api.storage.local.get(["enabled", "pairing", "profilePath", "profileName", "clientId", "liveSharing"]);
     if ((!settings.enabled && action !== "disconnect") || !settings.pairing) return {error:"Connect this browser to Window Warp first."};
     if (options.live && action === "snapshot" && !settings.liveSharing) return {error:"Live tab sharing is off."};
-    const [port, token] = settings.pairing.split(":");
-    if (!/^\d{1,5}$/.test(port || "") || !/^[a-f0-9]{32}$/.test(token || "")) return {error:"Check the pairing code in Window Warp settings."};
+    const [port, token, extra] = settings.pairing.split(":");
+    if (port !== bridgePort || !/^[a-f0-9]{32}$/.test(token || "") || extra !== undefined) return {error:`Use the current pairing code from Window Warp settings (port ${bridgePort}).`};
     if (!settings.clientId) {
         settings.clientId = crypto.randomUUID();
         await api.storage.local.set({clientId:settings.clientId});
     }
-    const open = ["poll", "status", "disconnect", "set-live", "create-workspace", "open-workspaces", "get-saved-tabs", "rename-saved-browser", "open-saved-browser", "open-workspace", "operation-status", "focus-result"].includes(action) ? [] : await api.windows.getAll({populate:true, windowTypes:["normal"]});
+    const open = ["poll", "status", "disconnect", "set-live", "create-workspace", "open-workspaces", "get-saved-tabs", "get-workspace-items", "rename-saved-browser", "open-saved-browser", "open-workspace", "operation-status", "focus-result"].includes(action) ? [] : await api.windows.getAll({populate:true, windowTypes:["normal"]});
     const windows = open.filter(window => !window.incognito && !closingWindows.has(window.id)).map(window => {
         const tabs = (window.tabs || []).filter(tab => typeof tab.url === "string" && tab.url.length > 0);
         return {id:window.id, title:tabs.find(tab=>tab.active)?.title || "", x:window.left, y:window.top, width:window.width, height:window.height,
             activeTab:Math.max(1, tabs.findIndex(tab=>tab.active)+1), tabs:tabs.map(tab=>({url:tab.url,title:tab.title || ""}))};
     }).filter(window => window.tabs.length > 0);
     try {
-        const response = await fetch(`http://127.0.0.1:${port}/bridge`, {method:"POST", headers:{"Content-Type":"text/plain"},
+        const response = await fetch(`http://127.0.0.1:${bridgePort}/bridge`, {method:"POST", headers:{"Content-Type":"text/plain"},
             body:JSON.stringify({token, action, clientId:settings.clientId, installationId:await managedInstallation(), browser:firefox ? "firefox" : "chromium", supportsFocus:true, profilePath:open.length ? settings.profilePath || "" : "", profileName:open.length ? settings.profileName || "" : "", windows, ...options})});
         const result = await response.json();
         if (["poll", "status"].includes(action) && !result.error) liveEnabled = !!result.live && !!settings.liveSharing;
@@ -167,7 +168,7 @@ api.runtime.onInstalled.addListener(poll);
 api.storage.onChanged.addListener(changes => { if (changes.liveSharing?.newValue === false || changes.enabled?.newValue === false) lastLiveState=""; if (changes.enabled || changes.pairing || changes.liveSharing) poll(); });
 api.alarms.onAlarm.addListener(alarm => { if (alarm.name === "connection") return poll(); });
 api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (!["status", "snapshot", "update", "disconnect", "set-live", "save-browser", "save-workspace", "sync-current", "update-elsewhere", "link-current", "get-saved-tabs", "open-saved-in-current", "rename-saved-browser", "open-saved-browser", "open-workspace", "operation-status", "create-workspace", "open-workspaces"].includes(message?.action)) return false;
+    if (!["status", "snapshot", "update", "disconnect", "set-live", "save-browser", "save-workspace", "sync-current", "suggest-sync", "update-elsewhere", "link-current", "get-saved-tabs", "get-workspace-items", "open-saved-in-current", "rename-saved-browser", "open-saved-browser", "open-workspace", "operation-status", "create-workspace", "open-workspaces"].includes(message?.action)) return false;
     const options = message.action === "snapshot" ? {explicit:true} : (message.options || {});
     const run = async () => {
         if (message.action === "open-saved-in-current") return openSavedInCurrent(options);

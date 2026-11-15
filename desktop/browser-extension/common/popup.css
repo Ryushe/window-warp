@@ -36,6 +36,14 @@ p { margin:0; }
 .library-row:last-child { border-bottom:0; }
 .row-heading { display:flex; align-items:center; gap:7px; min-width:0; }
 .row-heading strong { overflow-wrap:anywhere; }
+.library-expand, .item-expand { text-align:left; border:0; background:transparent; padding:4px 0; overflow-wrap:anywhere; }
+.library-expand { flex:1; min-width:0; font-weight:650; }
+.library-expand::before, .item-expand::before { content:"▸"; display:inline-block; width:1.2em; color:#b8afa3; }
+.library-expand[aria-expanded="true"]::before, .item-expand[aria-expanded="true"]::before { content:"▾"; }
+.row-contents { margin-top:8px; padding:8px 10px; background:#262421; border-radius:8px; }
+.workspace-contents, .tab-list { margin:0; padding-left:17px; }
+.workspace-contents > li, .tab-list > li { padding:3px 0; overflow-wrap:anywhere; }
+.tab-list small { display:block; color:#b8afa3; overflow-wrap:anywhere; }
 .row-count { margin-left:auto; white-space:nowrap; color:#b8afa3; font-size:12px; }
 .rename-button { padding:3px 5px; border-color:transparent; background:transparent; color:#b8afa3; font-size:17px; line-height:1; }
 .row-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }

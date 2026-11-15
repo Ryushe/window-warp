@@ -892,6 +892,24 @@ fn show_now(app: &AppHandle) {
     }
 }
 fn main() {
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "linux")]
+    let context = {
+        let mut context = context;
+        // GTK/KWin can stretch a fixed-size hidden WebKit window to the full
+        // screen height on first show. Keep the undecorated popup at its
+        // requested size by allowing the compositor to resize it on Linux.
+        if let Some(quick) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|window| window.label == "quick")
+        {
+            quick.resizable = true;
+        }
+        context
+    };
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .manage(Runtime::default())
@@ -1118,7 +1136,7 @@ fn main() {
             radial::radial_view,
             radial::cancel_radial
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("Could not start Window Warp")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {

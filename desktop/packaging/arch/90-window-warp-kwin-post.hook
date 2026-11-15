@@ -1,0 +1,18 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = kwin
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = window-warp
+
+[Action]
+Description = Checking the Window Warp KWin companion
+When = PostTransaction
+Exec = /usr/lib/window-warp/kwin-companion-manager complete
+Depends = window-warp

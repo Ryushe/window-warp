@@ -23,7 +23,6 @@
       <div class="primary-actions">
         <button id="update" class="primary has-tip" type="button" aria-label="Sync tabs" aria-describedby="sync-help">Sync tabs<span id="sync-help" class="tooltip" role="tooltip">Update the saved browser or workspace linked to this window.</span></button>
         <button id="save-browser" class="has-tip" type="button" aria-label="Save current tabs" aria-describedby="save-help">Save current tabs<span id="save-help" class="tooltip" role="tooltip">Create a new saved browser or workspace from this window.</span></button>
-        <button id="sync-elsewhere" class="has-tip" type="button" aria-label="Sync elsewhere" aria-describedby="elsewhere-help">Sync elsewhere…<span id="elsewhere-help" class="tooltip" role="tooltip">Update a different saved browser or workspace once.</span></button>
       </div>
       <label class="sr-only" for="destination">Current sync destination</label>
       <select id="destination"><option value="current">Checking destination…</option><option value="change">Choose current sync destination…</option></select>
@@ -49,7 +48,7 @@
       <div class="footer-actions"><button id="confirm-save-browser" class="primary" type="submit">Save</button><button id="cancel-save-browser" type="button">Cancel</button></div>
     </form>
     <section id="chooser" class="editor" hidden aria-labelledby="chooser-title">
-      <h2 id="chooser-title">Sync elsewhere</h2><p id="chooser-hint" class="hint"></p>
+      <h2 id="chooser-title">Sync tabs</h2><p id="chooser-hint" class="hint"></p>
       <label for="target-destination">Destination</label><select id="target-destination"></select>
       <label id="target-item-label" for="target-item" hidden>Browser window in workspace</label><select id="target-item" hidden></select>
       <p id="chooser-feedback" class="feedback" role="status" aria-live="polite"></p>

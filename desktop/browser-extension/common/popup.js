@@ -7,6 +7,8 @@ const message = async (action, options = {}) => {
 let workspaces = [], savedBrowsers = [], currentStatus = {}, activeTab = "saved", settingsOpen = false;
 let chooserMode = "elsewhere", pendingChoice = null, renaming = null, pendingLive = false, chooserBusy = false, syncBusy = false, statusSequence = 0, compatible = null;
 const queries = {saved:"", workspaces:""};
+let chooserTrigger = null;
+let chooserSource = Promise.resolve(undefined);
 
 function feedback(element, value, {error = false, quiet = false} = {}) {
     element.textContent = value || "";
@@ -51,6 +53,52 @@ function button(label, action, className = "") {
     if (className) node.className = className;
     node.addEventListener("click", action); return node;
 }
+function tabList(tabs) {
+    const list = document.createElement("ul"); list.className = "tab-list";
+    for (const tab of tabs || []) {
+        const entry = document.createElement("li");
+        const title = document.createElement("span"); title.textContent = tab.title || tab.url || "Untitled tab";
+        entry.append(title);
+        if (tab.title && tab.url) { const url = document.createElement("small"); url.textContent = tab.url; entry.append(url); }
+        list.append(entry);
+    }
+    if (!list.children.length) { const empty = document.createElement("li"); empty.textContent = "No saved tabs."; list.append(empty); }
+    return list;
+}
+function workspaceContents(items) {
+    const list = document.createElement("ul"); list.className = "workspace-contents";
+    for (const item of items || []) {
+        const entry = document.createElement("li");
+        if (!item.browser) entry.textContent = item.label || "Window";
+        else {
+            const tabs = tabList(item.browser.tabs);
+            tabs.hidden = true;
+            const expand = button(`${item.label || "Browser"} (${(item.browser.tabs || []).length} tabs)`, () => {
+                tabs.hidden = !tabs.hidden; expand.setAttribute("aria-expanded", String(!tabs.hidden));
+            }, "item-expand");
+            expand.setAttribute("aria-expanded", "false");
+            entry.append(expand, tabs);
+        }
+        list.append(entry);
+    }
+    if (!list.children.length) { const empty = document.createElement("li"); empty.textContent = "No saved windows."; list.append(empty); }
+    return list;
+}
+async function expandItem(expand, contents, kind, item) {
+    const opening = expand.getAttribute("aria-expanded") !== "true";
+    const sequence = Number(contents.dataset.loadSequence || 0) + 1;
+    contents.dataset.loadSequence = String(sequence);
+    expand.setAttribute("aria-expanded", String(opening)); contents.hidden = !opening;
+    if (!opening) return;
+    contents.textContent = "Loading…";
+    const result = await message(kind === "saved" ? "get-saved-tabs" : "get-workspace-items", kind === "saved" ? {savedBrowserId:item.id} : {workspaceId:item.id});
+    if (contents.hidden || contents.dataset.loadSequence !== String(sequence)) return;
+    contents.replaceChildren();
+    if (result?.error) {
+        const error = document.createElement("p"); error.className = "feedback error"; error.textContent = `${result.error} Close and expand to try again.`; contents.append(error); return;
+    }
+    contents.append(kind === "saved" ? tabList(result?.tabs) : workspaceContents(result?.items));
+}
 function selectTab(tab, focus = false) {
     queries[activeTab] = $("#list-search").value;
     activeTab = tab;
@@ -74,7 +122,10 @@ function renderList() {
     for (const item of items) {
         const row = document.createElement("article"); row.className = "library-row";
         const heading = document.createElement("div"); heading.className = "row-heading";
-        const name = document.createElement("strong"); name.textContent = item.name; heading.append(name);
+        const kind = activeTab;
+        const contents = document.createElement("div"); contents.className = "row-contents"; contents.hidden = true;
+        const name = button(item.name, () => expandItem(name, contents, kind, item), "library-expand");
+        name.setAttribute("aria-expanded", "false"); heading.append(name);
         if (activeTab === "saved") {
             const edit = button("✎", () => openRename(item), "rename-button"); edit.setAttribute("aria-label", `Rename ${item.name}`); heading.append(edit);
             heading.addEventListener("dblclick", event => { if (!event.target.closest("button")) openRename(item); });
@@ -85,10 +136,18 @@ function renderList() {
         heading.append(count); row.append(heading);
         const actions = document.createElement("div"); actions.className = "row-actions";
         if (activeTab === "saved") {
-            actions.append(button("Open in new browser", event => openDestination("open-saved-browser", {savedBrowserId:item.id}, item.name, event.currentTarget)));
-            actions.append(button("Open in current browser", event => openInCurrent(item, event.currentTarget)));
-        } else actions.append(button("Open workspace", event => openDestination("open-workspace", {workspaceId:item.id}, item.name, event.currentTarget)));
-        row.append(actions); target.append(row);
+            actions.append(button("Open new window", event => openDestination("open-saved-browser", {savedBrowserId:item.id}, item.name, event.currentTarget)));
+            actions.append(button("Open in this window", event => openInCurrent(item, event.currentTarget)));
+            const sync = button("Sync tabs", event => openChooser("elsewhere", `saved:${item.id}`, event.currentTarget), "row-sync");
+            sync.setAttribute("aria-label", `Sync current tabs to ${item.name}`); actions.append(sync);
+        } else {
+            actions.append(button("Open workspace", event => openDestination("open-workspace", {workspaceId:item.id}, item.name, event.currentTarget)));
+            if (item.items?.length) {
+                const sync = button("Sync tabs", event => openChooser("elsewhere", `workspace:${item.id}`, event.currentTarget), "row-sync");
+                sync.setAttribute("aria-label", `Sync current tabs to ${item.name}`); actions.append(sync);
+            }
+        }
+        row.append(actions, contents); target.append(row);
     }
 }
 async function showStatus() {
@@ -118,7 +177,7 @@ async function showStatus() {
     const destination = $("#destination"); destination.replaceChildren();
     const known = result.destination || (result.hasOwners ? "Detected when you sync" : "No current sync destination");
     destination.append(option("current", known), option("change", "Choose current sync destination…"));
-    $("#update").disabled = syncBusy || result.windowsAvailable === false || !(result.destination || result.hasOwners);
+    $("#update").disabled = syncBusy || !(result.destination || result.hasOwners || savedBrowsers.length || workspaces.some(item => item.items?.length));
     const firefox = typeof api.runtime.getURL === "function" && api.runtime.getURL("").startsWith("moz-extension:");
     $("#save-profile-hint").hidden = firefox || !!chosen;
     renderList();
@@ -249,20 +308,61 @@ function selectedChoice() {
     }
     return null;
 }
-function openChooser(mode) {
+function singleSyncTarget() {
+    const targets = savedBrowsers.map(item => `saved:${item.id}`);
+    for (const workspace of workspaces) for (const _item of workspace.items || []) targets.push(`workspace:${workspace.id}`);
+    return targets.length === 1 ? targets[0] : "";
+}
+function openChooser(mode, target = "", trigger = null, itemIndex = null, sourceWindowId = null) {
     chooserMode = mode; pendingChoice = null; showView("chooser"); fillTargets(); feedback($("#chooser-feedback"), "");
+    chooserTrigger = trigger;
+    chooserSource = Number.isInteger(sourceWindowId) ? Promise.resolve(sourceWindowId) : currentWindowId();
     $("#chooser-confirm").hidden = true; $("#chooser-actions").hidden = false;
-    $("#chooser-title").textContent = mode === "link" ? "Current sync destination" : "Sync elsewhere";
+    $("#chooser-title").textContent = mode === "link" ? "Current sync destination" : "Sync tabs";
     $("#chooser-hint").textContent = mode === "link" ? "Choose where future syncs for this window should go." : "Update a different saved browser or workspace once. Your current sync destination stays the same.";
     $("#chooser-review").textContent = mode === "link" ? "Use destination" : "Review update";
+    if (target) {
+        $("#target-destination").value = target; fillTargetItems();
+        if (itemIndex !== null && !$("#target-item").hidden) $("#target-item").value = String(itemIndex);
+        if (selectedChoice()) { reviewChoice(); return; }
+        if (!$("#target-item").hidden) { $("#target-item").focus(); return; }
+    }
     $("#target-destination").focus();
+}
+async function suggestSyncDestination(trigger) {
+    const windowId = await currentWindowId();
+    if (!Number.isInteger(windowId)) { setStatus("Open a non-private browser window and try again.", {error:true}); return; }
+    const result = await message("suggest-sync", {windowId});
+    const candidates = (result?.suggestions || []).filter(candidate => {
+        if (candidate.target?.startsWith("saved:")) return savedBrowsers.some(item => item.id === candidate.target.slice(6));
+        if (candidate.target?.startsWith("workspace:")) return workspaces.some(item => item.id === candidate.target.slice(10) && item.items?.some(window => window.index === candidate.itemIndex));
+        return false;
+    });
+    const unique = candidates.length === 1 ? candidates[0] : null;
+    openChooser("elsewhere", unique?.target || (!candidates.length ? singleSyncTarget() : ""), trigger, unique?.itemIndex ?? null, windowId);
+    if (candidates.length > 1) $("#chooser-hint").textContent = `Possible matches: ${candidates.map(item => item.label).join(", ")}. Choose a destination to review.`;
+    else if (result?.error) feedback($("#chooser-feedback"), "Could not suggest a match. Choose a destination to review.");
+}
+function closeChooser() {
+    showView("library");
+    (chooserTrigger && document.contains(chooserTrigger) ? chooserTrigger : $("#destination")).focus();
+    chooserTrigger = null;
+}
+function reviewChoice() {
+    pendingChoice = selectedChoice();
+    if (!pendingChoice) { feedback($("#chooser-feedback"), "Choose a destination and browser window.", {error:true}); return; }
+    feedback($("#chooser-feedback"), "");
+    if (chooserMode === "link" && !$("#live").checked) { applyChoice(); return; }
+    $("#chooser-confirm-text").textContent = chooserMode === "link" ? `Live updates may replace the saved tabs in ${pendingChoice.label}. Change the current destination?` : `Replace the saved tabs in ${pendingChoice.label} with tabs from this window? This is a one-time update.`;
+    $("#chooser-confirm-button").textContent = chooserMode === "link" ? "Change destination" : "Update saved tabs";
+    $("#chooser-actions").hidden = true; $("#chooser-confirm").hidden = false; $("#chooser-confirm-button").focus();
 }
 async function applyChoice() {
     if (!pendingChoice || chooserBusy) return;
     const controls = ["#chooser-review", "#chooser-confirm-button", "#chooser-cancel", "#chooser-keep", "#chooser-back", "#target-destination", "#target-item"];
     chooserBusy = true; for (const selector of controls) $(selector).disabled = true;
     try {
-        const id = await currentWindowId();
+        const id = await chooserSource;
         if (!Number.isInteger(id)) { feedback($("#chooser-feedback"), "Open a non-private browser window and try again.", {error:true}); return; }
         const result = await message(chooserMode === "link" ? "link-current" : "update-elsewhere", {...pendingChoice.options, windowId:id});
         if (result?.error) { feedback($("#chooser-feedback"), result.error, {error:true}); return; }
@@ -317,28 +417,24 @@ $("#update").addEventListener("click", async () => {
     const expectedDestinationId = currentStatus.destinationId;
     syncBusy = true; $("#update").disabled = true;
     try {
+        if ((!currentStatus.destination && !currentStatus.hasOwners) || currentStatus.windowsAvailable === false) {
+            await suggestSyncDestination($("#update")); return;
+        }
         const id = await currentWindowId();
         if (!Number.isInteger(id)) { setStatus("Open a non-private browser window and try again.", {error:true}); return; }
         const options = {windowId:id};
         if (typeof expectedDestinationId === "string") options.expectedDestinationId = expectedDestinationId;
         const result = await message("sync-current", options); await showStatus();
-        if (result?.error) setStatus(result.error, {error:true}); else setStatus(`Synced tabs to ${result.destination}.`);
-    } finally { syncBusy = false; $("#update").disabled = currentStatus.windowsAvailable === false || !(currentStatus.destination || currentStatus.hasOwners); }
+        if (result?.error?.includes("no unique saved destination")) {
+            await suggestSyncDestination($("#update"));
+        } else if (result?.error) setStatus(result.error, {error:true}); else setStatus(`Synced tabs to ${result.destination}.`);
+    } finally { syncBusy = false; $("#update").disabled = !(currentStatus.destination || currentStatus.hasOwners || savedBrowsers.length || workspaces.some(item => item.items?.length)); }
 });
-$("#sync-elsewhere").addEventListener("click", () => openChooser("elsewhere"));
 $("#target-destination").addEventListener("change", fillTargetItems);
-$("#chooser-cancel").addEventListener("click", () => { showView("library"); $("#sync-elsewhere").focus(); });
-$("#chooser-keep").addEventListener("click", () => { showView("library"); $("#sync-elsewhere").focus(); });
+$("#chooser-cancel").addEventListener("click", closeChooser);
+$("#chooser-keep").addEventListener("click", closeChooser);
 $("#chooser-back").addEventListener("click", () => { $("#chooser-confirm").hidden = true; $("#chooser-actions").hidden = false; $("#chooser-review").focus(); });
-$("#chooser-review").addEventListener("click", () => {
-    pendingChoice = selectedChoice();
-    if (!pendingChoice) { feedback($("#chooser-feedback"), "Choose a destination and browser window.", {error:true}); return; }
-    feedback($("#chooser-feedback"), "");
-    if (chooserMode === "link" && !$("#live").checked) { applyChoice(); return; }
-    $("#chooser-confirm-text").textContent = chooserMode === "link" ? `Live updates may replace the saved tabs in ${pendingChoice.label}. Change the current destination?` : `Replace the saved tabs in ${pendingChoice.label} with tabs from this window? This is a one-time update.`;
-    $("#chooser-confirm-button").textContent = chooserMode === "link" ? "Change destination" : "Update saved tabs";
-    $("#chooser-actions").hidden = true; $("#chooser-confirm").hidden = false; $("#chooser-confirm-button").focus();
-});
+$("#chooser-review").addEventListener("click", reviewChoice);
 $("#chooser-confirm-button").addEventListener("click", applyChoice);
 $("#rename-cancel").addEventListener("click", () => { showView("library"); renaming = null; });
 $("#rename-form").addEventListener("submit", async event => {

@@ -968,6 +968,14 @@ for (const legacy of [false,true]) {
     });
 }
 
+test("saved browser sync shortcut uses the application control bridge", () => {
+    const f = fixture([{label:"Browser sync",shortcut:"Ctrl+Alt+Y",action:"sync-browser"}]);
+    f.workspace.activeWindow = null;
+    f.workspace.screens = [];
+    f.trigger("Browser sync");
+    assert.deepEqual(f.calls[0], ["fixture","/Control","com.windowwarp.Control","Action","test","sync-browser"]);
+});
+
 test("application controls use the native bridge even when no desktop window is active", () => {
     const f = fixture([{label:"Pause",shortcut:"Ctrl+Alt+P",action:"toggle-pause"}]);
     f.workspace.activeWindow = null;

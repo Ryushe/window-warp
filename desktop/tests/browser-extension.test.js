@@ -8,7 +8,7 @@ const source = fs.readFileSync(new URL("../browser-extension/common/background.j
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function event() { return {listeners:[],addListener(fn){this.listeners.push(fn);}}; }
 async function fixture(firefox = false, {installType = "development", version = "0.1.1", marker = "fixture-installation"} = {}) {
-    const data = {enabled:true,pairing:"43210:0123456789abcdef0123456789abcdef",profilePath:"/profiles/work",profileName:"Work",clientId:"fixture"};
+    const data = {enabled:true,pairing:"43871:0123456789abcdef0123456789abcdef",profilePath:"/profiles/work",profileName:"Work",clientId:"fixture"};
     const calls = [], activated = [], timers = new Map(); let nextTimer = 0, windowReads = 0, reloads = 0, alarm = null, pollBlock = null;
     const server = {live:false,requestId:""};
     const api = {
@@ -52,6 +52,17 @@ for (const firefox of [false,true]) {
         assert.deepEqual(e.calls.filter(call=>call.body.action==='focus-result').slice(-2).map(call=>call.body.name),['failed','failed']);
     });
 }
+test("the extension only contacts the fixed bridge port", async () => {
+    const e=await fixture();
+    assert.ok(e.calls.every(call=>call.url==="http://127.0.0.1:43871/bridge"));
+    const calls=e.calls.length, reads=e.windowReads;
+    for (const pairing of ["43210:0123456789abcdef0123456789abcdef", "43871:0123456789abcdef0123456789abcdef:extra"]) {
+        e.data.pairing=pairing;
+        assert.match((await e.send("snapshot")).error,/current pairing code.*43871/);
+    }
+    assert.equal(e.calls.length,calls,"an old or malformed code cannot send requests elsewhere");
+    assert.equal(e.windowReads,reads,"an invalid code is rejected before reading tabs");
+});
 test("Firefox alarm wakes an idle extension for an on-demand tab request", async () => {
     const e=await fixture(true);
     assert.equal(e.alarm.periodInMinutes,0.1);
@@ -221,10 +232,10 @@ test("only a managed development extension reloads once for a newer version", as
     const firefox=await fixture(true); firefox.server.extensionVersion="0.1.2";
     await firefox.runTimer(); assert.equal(firefox.reloads,1,"Firefox development extensions use the same guarded update flow");
 });
-test("extension manifests use the app icon and grant only local bridge access", () => {
+test("extension manifests use the app icon and require no host permissions", () => {
     for (const name of ["chromium","firefox"]) {
         const manifest=JSON.parse(fs.readFileSync(new URL(`../browser-extension/${name}-manifest.json`,import.meta.url),"utf8"));
-        assert.deepEqual(manifest.host_permissions,["http://127.0.0.1/*"]);
+        assert.deepEqual(manifest.host_permissions || [],[]);
         assert.ok(manifest.permissions.includes("tabs"));
         const size=name === "firefox" ? "512" : "128";
         assert.equal(manifest.icons[size],"icon.png");
@@ -279,10 +290,8 @@ test("sync elsewhere requires a workspace, browser window, and replacement confi
         }}
     };
     vm.runInNewContext(popup,{window,document,chrome:api}); await tick();
-    document.querySelector("#sync-elsewhere").click();
-    document.querySelector("#target-destination").value="workspace:work";
-    document.querySelector("#target-destination").dispatchEvent(new window.Event("change"));
-    document.querySelector("#chooser-review").click();
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector("#workspace-list .row-sync").click();
     assert.equal(document.querySelector("#chooser-confirm").hidden,false);
     assert.equal(calls.some(call=>call.action==="update-elsewhere"),false);
     document.querySelector("#chooser-confirm-button").click(); await tick(); await tick();
@@ -381,9 +390,7 @@ test("updating an existing saved browser elsewhere requires confirmation", async
         }}
     };
     vm.runInNewContext(popup,{window,document,chrome:api}); await tick(); await tick();
-    document.querySelector("#sync-elsewhere").click();
-    const select=document.querySelector("#target-destination"); select.value="saved:saved"; select.dispatchEvent(new window.Event("change"));
-    document.querySelector("#chooser-review").click();
+    document.querySelector("#saved-browser-list .row-sync").click();
     assert.equal(document.querySelector("#chooser-confirm").hidden,false);
     assert.equal(calls.some(call=>call.action==="update-elsewhere"),false);
     document.querySelector("#chooser-back").click();
@@ -485,6 +492,75 @@ test("the extension lists and searches saved browsers and workspaces without cap
     assert.equal(e.reads,0);
 });
 
+test("saved tabs and workspace windows expand only when requested", async () => {
+    const e=await libraryPopup({
+        "get-saved-tabs":()=>({tabs:[{title:"Example",url:"https://example.test/"}]}),
+        "get-workspace-items":()=>({items:[{label:"Editor"},{label:"Firefox",browser:{kind:"firefox",tabs:[{title:"Research",url:"https://research.test/"}]}}]})
+    }), {document}=e;
+    const saved=document.querySelector("#saved-browser-list .library-expand");
+    assert.equal(e.calls.some(call=>call.action==="get-saved-tabs"),false);
+    saved.click(); await tick();
+    assert.equal(saved.getAttribute("aria-expanded"),"true");
+    assert.match(document.querySelector("#saved-browser-list .row-contents").textContent,/Example/);
+    assert.equal(e.reads,0);
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector("#workspace-list .library-expand").click(); await tick();
+    assert.match(document.querySelector("#workspace-list .row-contents").textContent,/Editor/);
+    const browser=document.querySelector("#workspace-list .item-expand");
+    assert.equal(browser.getAttribute("aria-expanded"),"false");
+    browser.click();
+    assert.equal(browser.getAttribute("aria-expanded"),"true");
+    assert.match(browser.parentNode.querySelector(".tab-list").textContent,/Research/);
+    assert.equal(e.reads,0);
+});
+
+test("unlinked sync asks which destination to replace instead of failing silently", async () => {
+    const e=await libraryPopup({status:(_request,status)=>({...status,destination:null,hasOwners:false})}), {document}=e;
+    assert.equal(document.querySelector("#update").disabled,false);
+    document.querySelector("#update").click(); await tick(); await tick();
+    assert.equal(document.querySelector("#chooser").hidden,false);
+    assert.equal(e.calls.some(call=>call.action==="sync-current" || call.action==="update-elsewhere"),false);
+    assert.equal(document.querySelector("#chooser-confirm").hidden,true);
+});
+
+test("unlinked sync reviews the only strong tab match and shows competing matches", async () => {
+    let suggestions=[{target:"workspace:focus",itemIndex:2,label:"Focus / Second browser",overlap:2}];
+    const e=await libraryPopup({
+        status:(_request,status)=>({...status,destination:null,hasOwners:false}),
+        "suggest-sync":()=>({suggestions})
+    }), {document}=e;
+    document.querySelector("#update").click(); await tick(); await tick();
+    assert.equal(document.querySelector("#chooser-confirm").hidden,false);
+    assert.match(document.querySelector("#chooser-confirm-text").textContent,/Focus \/ Second browser/);
+    assert.equal(e.calls.some(call=>call.action==="update-elsewhere"),false);
+    document.querySelector("#chooser-keep").click();
+    suggestions.push({target:"saved:research",label:"Research",overlap:2});
+    document.querySelector("#update").click(); await tick(); await tick();
+    assert.equal(document.querySelector("#chooser-confirm").hidden,true);
+    assert.match(document.querySelector("#chooser-hint").textContent,/Focus \/ Second browser, Research/);
+});
+
+test("failed expansion reports an error and can be retried", async () => {
+    let attempts=0;
+    const e=await libraryPopup({"get-saved-tabs":()=>++attempts === 1 ? {error:"Saved browser is unavailable."} : {tabs:[{url:"https://example.test/"}]}}), {document}=e;
+    const expand=document.querySelector("#saved-browser-list .library-expand");
+    expand.click(); await tick();
+    assert.match(document.querySelector("#saved-browser-list .row-contents").textContent,/unavailable/);
+    expand.click(); expand.click(); await tick();
+    assert.match(document.querySelector("#saved-browser-list .row-contents").textContent,/example\.test/);
+});
+
+test("a delayed expansion cannot replace a newer view after reopening", async () => {
+    let finish, attempts=0;
+    const e=await libraryPopup({"get-saved-tabs":()=>++attempts === 1 ? new Promise(resolve=>{finish=resolve;}) : {tabs:[{url:"https://new.test/"}]}}), {document}=e;
+    const expand=document.querySelector("#saved-browser-list .library-expand");
+    expand.click(); expand.click(); expand.click(); await tick();
+    finish({tabs:[{url:"https://old.test/"}]}); await tick();
+    const contents=document.querySelector("#saved-browser-list .row-contents").textContent;
+    assert.match(contents,/new\.test/);
+    assert.doesNotMatch(contents,/old\.test/);
+});
+
 test("saving current tabs can create a browser-only workspace and opt into linking", async () => {
     const e=await libraryPopup(), {document,window}=e;
     document.querySelector("#save-browser").click(); await tick(); await tick();
@@ -520,8 +596,8 @@ test("opening a workspace waits for the background operation without sending tab
 
 test("an ambiguous workspace choice cannot overwrite tabs until a window is selected", async () => {
     const e=await libraryPopup(), {document,window}=e;
-    document.querySelector("#sync-elsewhere").click();
-    const select=document.querySelector("#target-destination"); select.value="workspace:focus"; select.dispatchEvent(new window.Event("change"));
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector("#workspace-list .row-sync").click();
     document.querySelector("#chooser-review").click();
     assert.match(document.querySelector("#chooser-feedback").textContent,/Choose a destination and browser window/);
     assert.equal(e.calls.some(call=>call.action==="update-elsewhere"),false);
@@ -530,6 +606,16 @@ test("an ambiguous workspace choice cannot overwrite tabs until a window is sele
     document.querySelector("#chooser-confirm-button").click(); for(let i=0;i<4;i++) await tick();
     assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.action==="update-elsewhere").options)),{workspaceId:"focus",itemIndex:2,expectedRevision:"b",windowId:7});
     assert.match(document.querySelector("#status").textContent,/current sync destination stays the same/);
+});
+
+test("sync keeps the original source browser window if focus changes during confirmation", async () => {
+    const e=await libraryPopup(), {document}=e;
+    const sync=document.querySelector("#saved-browser-list .row-sync");
+    assert.match(sync.getAttribute("aria-label"),/Research/);
+    sync.click(); await tick();
+    e.api.windows.getCurrent=async()=>({id:9,incognito:false});
+    document.querySelector("#chooser-confirm-button").click(); await tick(); await tick();
+    assert.equal(e.calls.find(call=>call.action==="update-elsewhere").options.windowId,7);
 });
 
 test("a separate extension popup uses the sole normal window without guessing among several", async () => {

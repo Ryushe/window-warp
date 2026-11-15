@@ -22,7 +22,7 @@ async function fixture(workspaces=[defaultWorkspace], options={}) {
         if(command==="refresh_saved_browser") {
             if(options.refreshGate) await options.refreshGate;
             if(options.refreshError) throw new Error("Browser unavailable");
-            return {profile:structuredClone(saved.profiles[0]),refreshed:true};
+            return {profile:structuredClone(saved.profiles[0]),refreshed:options.refreshed !== false};
         }
         if(command==="restore_saved_browser") return [{restored:true}];
         if(command==="delete_saved_browser") {
@@ -63,6 +63,40 @@ test("saved browsers expand to show tabs and remain expanded after a live refres
     assert.match(e.document.querySelector(".saved-browser-preview").textContent,/https:\/\/changed\.test\//);
     await e.press(".saved-browser-description");
     assert.equal(e.document.querySelector(".saved-browser-preview").hidden,true);
+});
+
+test("saved browser sync uses its identified live window and reports the result",async()=>{
+    const e=await fixture();
+    await e.press('[data-action="sync"]');
+    assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.command==="refresh_saved_browser").args)),{id:"saved"});
+    assert.match(e.document.querySelector("#saved-browser-status").textContent,/Synced Research tabs/);
+});
+
+test("saved browser sync explains an unmatched browser and permits retry",async()=>{
+    const e=await fixture(undefined,{refreshed:false});
+    await e.press('[data-action="sync"]');
+    assert.match(e.document.querySelector("#saved-browser-status").textContent,/extension/);
+    assert.equal(e.document.querySelector("#saved-browser-status").classList.contains("error"),true);
+    assert.equal(e.document.querySelector('[data-action="sync"]').disabled,false);
+});
+
+test("saved browser sync ignores duplicate presses while a capture is running",async()=>{
+    let finish;
+    const refreshGate=new Promise(resolve=>{finish=resolve;});
+    const e=await fixture(undefined,{refreshGate});
+    const sync=e.document.querySelector('[data-action="sync"]');
+    sync.click(); sync.click(); await tick();
+    assert.equal(e.calls.filter(call=>call.command==="refresh_saved_browser").length,1);
+    assert.equal(sync.disabled,true);
+    finish(); await tick(); await tick();
+    assert.equal(e.document.querySelector('[data-action="sync"]').disabled,false);
+});
+
+test("browser sync shortcut focuses an available saved browser action",async()=>{
+    const e=await fixture();
+    e.window.dispatchEvent(new e.window.CustomEvent("warp-browser-sync-request"));
+    await tick(); await tick();
+    assert.equal(e.document.querySelector('[data-action="sync"]').getAttribute("aria-label"),"Sync tabs for Research tabs");
 });
 
 test("a single workspace opens a browser-and-URLs chooser before adding",async()=>{

@@ -22,6 +22,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 const MAX_REQUEST: usize = 4 * 1024 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
+const BRIDGE_PORT: u16 = 43871;
 const SNAPSHOT_LIFETIME: Duration = Duration::from_secs(120);
 const IDLE_EXTENSION_WAIT: Duration = Duration::from_secs(70);
 
@@ -1913,6 +1914,22 @@ pub fn restore_enabled(app: &AppHandle) -> Result<(), String> {
     }
     Ok(())
 }
+fn prepare_bridge_config(config: &mut Config) {
+    if config.port != BRIDGE_PORT
+        || config.token.len() != 32
+        || !config.token.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        // An existing pairing points at a different listener; require a new
+        // code so it cannot authorize a different process on the old port.
+        config.token = uuid::Uuid::new_v4().simple().to_string();
+    }
+    config.port = BRIDGE_PORT;
+}
+fn bind_bridge(port: u16) -> Result<TcpListener, String> {
+    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).map_err(|_| {
+        format!("Browser connection port {port} is unavailable. Close any app using it or check your system's port reservations, then try again.")
+    })
+}
 fn start(app: &AppHandle) -> Result<(), String> {
     let bridge = app.state::<Bridge>();
     let mut state = bridge.state.lock().map_err(|e| e.to_string())?;
@@ -1924,22 +1941,9 @@ fn start(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let mut config = read_config(app);
-    if config.token.len() != 32 || !config.token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        config.token = uuid::Uuid::new_v4().simple().to_string();
-    }
-    let listener = match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port)) {
-        Ok(listener) => listener,
-        Err(_) if config.port != 0 => {
-            // A changed port requires re-pairing; rotate the old code so it
-            // cannot authorize requests to the new listener.
-            config.token = uuid::Uuid::new_v4().simple().to_string();
-            TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                .map_err(|_| "Could not start the local browser connection.".to_string())?
-        }
-        Err(_) => return Err("Could not start the local browser connection.".into()),
-    };
+    prepare_bridge_config(&mut config);
+    let listener = bind_bridge(BRIDGE_PORT)?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    config.port = listener.local_addr().map_err(|e| e.to_string())?.port();
     config.enabled = true;
     write_config(app, &config)?;
     let running = Arc::new(AtomicBool::new(true));
@@ -2468,6 +2472,79 @@ fn selected_extension_window(request: &Request) -> Result<&ExtensionWindow, Stri
         .ok_or_else(|| "That browser window is no longer available. Choose it again.".into())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncSuggestion {
+    target: String,
+    item_index: Option<usize>,
+    label: String,
+    overlap: usize,
+}
+
+// Suggestions are shown for review, never written automatically. Require at
+// least two distinct web URLs so common new-tab pages do not imply ownership.
+fn sync_suggestions(
+    workspaces: &[crate::workspaces::Workspace],
+    saved_browsers: &[crate::workspaces::Workspace],
+    kind: BrowserKind,
+    profile_path: &str,
+    window: &ExtensionWindow,
+) -> Vec<SyncSuggestion> {
+    let current: HashSet<_> = window
+        .tabs
+        .iter()
+        .map(|tab| tab.url.as_str())
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .collect();
+    let mut suggestions = Vec::new();
+    for (profiles, saved) in [(workspaces, false), (saved_browsers, true)] {
+        for profile in profiles {
+            for (index, item) in profile.items.iter().enumerate() {
+                let Some(browser) = item.browser.as_ref().filter(|browser| browser.kind == kind)
+                else {
+                    continue;
+                };
+                if !profile_path.is_empty()
+                    && !browser.profile_path.is_empty()
+                    && !same_path(profile_path, &browser.profile_path)
+                {
+                    continue;
+                }
+                let overlap = browser
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.url.as_str())
+                    .filter(|url| current.contains(url))
+                    .collect::<HashSet<_>>()
+                    .len();
+                if overlap < 2 {
+                    continue;
+                }
+                suggestions.push(SyncSuggestion {
+                    target: format!(
+                        "{}:{}",
+                        if saved { "saved" } else { "workspace" },
+                        profile.id
+                    ),
+                    item_index: (!saved).then_some(index),
+                    label: if saved {
+                        profile.name.clone()
+                    } else {
+                        format!("{} / {}", profile.name, item.label)
+                    },
+                    overlap,
+                });
+            }
+        }
+    }
+    suggestions.sort_by(|a, b| {
+        b.overlap
+            .cmp(&a.overlap)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    suggestions
+}
+
 fn replace_target_tabs(
     item: &mut WorkspaceItem,
     request: &Request,
@@ -2786,9 +2863,11 @@ fn handle(
         "save-browser",
         "save-workspace",
         "sync-current",
+        "suggest-sync",
         "update-elsewhere",
         "link-current",
         "get-saved-tabs",
+        "get-workspace-items",
         "rename-saved-browser",
         "open-saved-browser",
         "open-workspace",
@@ -2905,6 +2984,33 @@ fn handle(
     if request.action == "open-workspace" || request.action == "open-saved-browser" {
         return open_from_extension(app, &request, &client_id);
     }
+    if request.action == "get-workspace-items" {
+        let runtime = app.state::<crate::Runtime>();
+        let _guard = runtime
+            .workspace_io
+            .lock()
+            .map_err(|error| error.to_string())?;
+        let store = crate::workspaces::load(app)?;
+        let workspace = store
+            .profiles
+            .iter()
+            .find(|item| item.id == request.workspace_id)
+            .ok_or("That workspace no longer exists. Refresh the list and try again.")?;
+        let items: Vec<_> = workspace
+            .items
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "label": if item.label.is_empty() { &item.window.app_id } else { &item.label },
+                    "browser": item.browser.as_ref().map(|browser| serde_json::json!({
+                        "kind": browser.kind,
+                        "tabs": browser.tabs,
+                    })),
+                })
+            })
+            .collect();
+        return Ok(serde_json::json!({"items":items}));
+    }
     if request.action == "get-saved-tabs" || request.action == "rename-saved-browser" {
         let runtime = app.state::<crate::Runtime>();
         let _guard = runtime
@@ -2981,6 +3087,24 @@ fn handle(
     }
     if request.action == "save-workspace" {
         return save_workspace_from_extension(app, &request, &client_id);
+    }
+    if request.action == "suggest-sync" {
+        let window = selected_extension_window(&request)?;
+        let runtime = app.state::<crate::Runtime>();
+        let _guard = runtime
+            .workspace_io
+            .lock()
+            .map_err(|error| error.to_string())?;
+        let workspaces = crate::workspaces::load(app)?;
+        let saved = crate::workspaces::load_saved_browsers(app)?;
+        let suggestions = sync_suggestions(
+            &workspaces.profiles,
+            &saved.profiles,
+            request.browser,
+            &request.profile_path,
+            window,
+        );
+        return Ok(serde_json::json!({"suggestions": suggestions}));
     }
     if request.action == "sync-current" {
         return sync_current_from_extension(app, &request, &client_id);
@@ -3982,10 +4106,9 @@ fn sync_current_from_extension(
         &snapshot,
         Some(window.id),
     );
-    let destination = destinations
-        .get(&window.id)
-        .cloned()
-        .ok_or("This window has no unique saved destination. Choose a current sync destination above, or use Sync elsewhere for a one-time update.")?;
+    let destination = destinations.get(&window.id).cloned().ok_or(
+        "This window has no unique saved destination. Choose a saved browser or workspace to sync.",
+    )?;
     let current_revision = revision(
         state
             .config
@@ -4233,6 +4356,37 @@ mod tests {
     };
 
     #[test]
+    fn fixed_bridge_port_rotates_legacy_pairings_and_keeps_current_ones() {
+        let old_token = "0123456789abcdef0123456789abcdef";
+        let mut config = Config {
+            port: 43210,
+            token: old_token.into(),
+            ..Default::default()
+        };
+        prepare_bridge_config(&mut config);
+        assert_eq!(config.port, BRIDGE_PORT);
+        assert_ne!(config.token, old_token);
+        assert_eq!(config.token.len(), 32);
+        let current = config.token.clone();
+        prepare_bridge_config(&mut config);
+        assert_eq!(config.token, current);
+        config.token = "invalid".into();
+        prepare_bridge_config(&mut config);
+        assert_ne!(config.token, "invalid");
+        assert_eq!(config.token.len(), 32);
+    }
+
+    #[test]
+    fn an_unavailable_bridge_port_does_not_fall_back_to_another_port() {
+        let occupied = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let error = bind_bridge(port)
+            .err()
+            .expect("the occupied port must be rejected");
+        assert!(error.contains(&port.to_string()));
+    }
+
+    #[test]
     fn matches_edge_multi_tab_titles_without_accepting_unrelated_prefixes() {
         assert!(title_matches(
             "Research and 1 more page - Profile 1 - Microsoft Edge",
@@ -4361,6 +4515,69 @@ mod tests {
                 }],
             }],
         }
+    }
+
+    #[test]
+    fn sync_suggestions_require_two_distinct_urls_and_respect_browser_profiles() {
+        let mut live = snapshot().windows.remove(0);
+        live.tabs.push(Tab {
+            url: "https://second.test/".into(),
+            title: "Second".into(),
+        });
+        let mut candidate = item("one", "Research", 10);
+        candidate.browser = Some(Browser {
+            kind: BrowserKind::Firefox,
+            profile_path: "profile-a".into(),
+            tabs: live.tabs.clone(),
+            active_tab: 1,
+            ..Default::default()
+        });
+        let workspace = crate::workspaces::Workspace {
+            id: "work".into(),
+            name: "Work".into(),
+            platform: std::env::consts::OS.into(),
+            items: vec![candidate.clone()],
+        };
+        let saved = crate::workspaces::Workspace {
+            id: "saved".into(),
+            name: "Research".into(),
+            platform: std::env::consts::OS.into(),
+            items: vec![candidate],
+        };
+        let both = sync_suggestions(
+            std::slice::from_ref(&workspace),
+            std::slice::from_ref(&saved),
+            BrowserKind::Firefox,
+            "profile-a",
+            &live,
+        );
+        assert_eq!(
+            both.len(),
+            2,
+            "competing workspace and saved-browser matches remain visible"
+        );
+        assert!(both.iter().all(|candidate| candidate.overlap == 2));
+        assert!(sync_suggestions(
+            std::slice::from_ref(&workspace),
+            &[],
+            BrowserKind::Firefox,
+            "profile-b",
+            &live
+        )
+        .is_empty());
+        assert!(sync_suggestions(
+            std::slice::from_ref(&workspace),
+            &[],
+            BrowserKind::Chromium,
+            "",
+            &live
+        )
+        .is_empty());
+        live.tabs[1] = live.tabs[0].clone();
+        assert!(
+            sync_suggestions(&[workspace], &[saved], BrowserKind::Firefox, "", &live).is_empty(),
+            "duplicate URLs are not independent evidence"
+        );
     }
 
     #[test]

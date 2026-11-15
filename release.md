@@ -1,9 +1,35 @@
 # Window Warp releases
 
 - **Windows:** Build an MSIX package for the Microsoft Store.
-- **Linux:** Build a Debian `.deb` package for official app releases.
+- **Linux:** Build and test distribution-specific KDE Plasma packages. Debian/Ubuntu
+  and the local Arch recipe have separate build paths; publish only combinations
+  that have passed their own installation and runtime checks.
 - **Browser extensions:** Firefox Add-ons is packaged for manual submission below. Chrome
   Web Store distribution is pending.
+
+## GitHub release layout
+
+Group download links and compatibility details by platform in the release
+description. Put the distribution names underneath **KDE Plasma (Linux)**:
+
+```markdown
+## Windows
+- [Installer name](link): supported Windows versions and architecture.
+
+## KDE Plasma (Linux)
+- Debian / Ubuntu / Linux Mint: distribution version, architecture, Plasma
+  version and exact compatible KWin package; link to the tested package.
+- Arch Linux: distribution snapshot, architecture, Plasma version and exact
+  compatible KWin package; link to the tested package.
+- Other distributions: state when no tested package is available.
+
+## Browser extensions
+- Firefox and Chromium availability and setup.
+```
+
+Replace the examples with only the artifacts and environments actually tested.
+Linux Mint's usual Cinnamon desktop needs a separate integration; a Debian
+package built for Plasma does not establish Cinnamon support. See [BUILD.md](BUILD.md).
 
 ## Firefox Add-ons
 
@@ -136,3 +162,12 @@ target distribution before publishing.
 The package's visible `window-warp.desktop` matches the Wayland application
 ID and uses the uniquely named `com.windowwarp.desktop` icon. The generated
 legacy entry stays available but hidden from launchers to avoid duplicates.
+
+## Linux Arch package
+
+The local recipe in `desktop/packaging/arch/README.md` builds a pacman package
+against the installed KWin SDK. It includes a compatibility gate for KWin
+updates. Treat it as experimental until its build, installation, upgrade,
+restart, and native shortcut tests have passed for the exact target. It is not
+an AUR release. RPM packages and desktop backends other than KWin remain future
+work; do not list them as supported until built and tested.

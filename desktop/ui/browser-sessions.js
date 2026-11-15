@@ -23,6 +23,7 @@
     let refreshPending = false;
     let request = 0;
     const expandedBrowsers = new Set();
+    const syncingBrowsers = new Set();
 
     function feedback(message, error = false) {
         window.WarpErrorTimer.set(status, message, {error, hideWhenEmpty:true});
@@ -305,6 +306,23 @@
                     feedback(results.find(result=>result.warning)?.warning || `Opened ${profile.name}.`);
                 } finally { open.disabled=deletingBrowser; }
             }));
+            const sync = button("Sync tabs", () => run(async () => {
+                if (syncingBrowsers.has(profile.id)) return;
+                closeChoice(); syncingBrowsers.add(profile.id); sync.disabled=true;
+                feedback(`Checking ${profile.name}…`);
+                try {
+                    const result=await native.core.invoke("refresh_saved_browser", {id:profile.id});
+                    if (!result.refreshed) throw new Error("Could not identify the open browser window. Use Sync tabs beside this browser in the extension.");
+                    await refresh({profileId:profile.id,action:"sync"});
+                    feedback(`Synced ${profile.name}.`);
+                } finally {
+                    syncingBrowsers.delete(profile.id);
+                    const current=[...list.children].find(card=>card.dataset.profileId===profile.id)?.querySelector('[data-action="sync"]');
+                    if (current) current.disabled=deletingBrowser;
+                }
+            }));
+            sync.dataset.action="sync"; sync.disabled=syncingBrowsers.has(profile.id);
+            sync.setAttribute("aria-label", `Sync tabs for ${profile.name}`);
             const add = button("Add to workspace", async () => {
                 if (!openChoice(panel, add, profile.id, "add")) return;
                 const opened = choice;
@@ -364,7 +382,7 @@
             confirm.className="saved-browser-delete";
             confirmation.append(hint, confirm, keep);
             const remove=iconButton(`Delete saved browser ${profile.name}`, "delete", () => { if (deletingBrowser) return; closeChoice(); confirmation.hidden=false; keep.focus(); }); remove.dataset.action="delete";
-            actions.append(open, add, edit, remove, panel); main.append(checkbox, text, actions); card.append(main, preview, confirmation); list.append(card);
+            actions.append(open, sync, add, edit, remove, panel); main.append(checkbox, text, actions); card.append(main, preview, confirmation); list.append(card);
         }
         window.WarpWorkspaceSelection?.registerBrowsers((store?.profiles || []).map(profile => profile.id));
         if (focusId) {
@@ -393,4 +411,10 @@
     });
     document.querySelector("#show-workspaces").addEventListener("click", () => refresh());
     window.addEventListener("warp-saved-browsers-updated", () => refresh());
+    window.addEventListener("warp-browser-sync-request", async () => {
+        await refresh();
+        const target=list.querySelector('[data-action="sync"]') || document.querySelector("#saved-browsers-heading");
+        if (!target.hasAttribute("tabindex") && target.tagName === "H2") target.tabIndex=-1;
+        target.scrollIntoView?.({block:"center"}); target.focus({preventScroll:true});
+    });
 })();

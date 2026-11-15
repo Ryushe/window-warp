@@ -1,0 +1,10 @@
+[Unit]
+Description=Prepare the compatible Window Warp KWin companion
+After=local-fs.target
+Before=display-manager.service
+ConditionPathExists=/usr/lib/window-warp/kwin/package-version
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/window-warp/kwin-companion-manager reconcile
+TimeoutStartSec=10s

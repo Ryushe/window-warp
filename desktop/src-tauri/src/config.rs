@@ -171,6 +171,14 @@ impl Default for Config {
                     "float",
                 ),
                 shortcut(
+                    "Sync a saved browser",
+                    "Shift+Super+Y",
+                    "sync-browser",
+                    "",
+                    "burner",
+                    "float",
+                ),
+                shortcut(
                     "Pause / resume shortcuts",
                     "Super+Semicolon",
                     "toggle-pause",
@@ -361,6 +369,7 @@ impl Config {
                 "open-editor",
                 "open-workspaces",
                 "update-workspace",
+                "sync-browser",
             ]
             .contains(&binding.action.as_str())
             {
@@ -492,6 +501,7 @@ mod tests {
                 ("Super+B", "open-editor", "", "burner", "float"),
                 ("Super+O", "open-workspaces", "", "burner", "float"),
                 ("Super+Y", "update-workspace", "", "burner", "float"),
+                ("Shift+Super+Y", "sync-browser", "", "burner", "float"),
                 ("Super+Semicolon", "toggle-pause", "", "burner", "float"),
                 ("Super+Z", "toggle-maximize", "", "burner", "float"),
                 ("Super+Q", "close-window", "", "burner", "float"),
@@ -536,9 +546,14 @@ mod tests {
         config.bindings[3].shortcut = "win+;".into();
         config.bindings[3].enabled = false;
         config.bindings[4].label = "Unsaved edit".into();
-        let proposal = config.preview_reassignment(1).unwrap();
         // The default pause shortcut also uses Super+Semicolon.
-        assert_eq!(proposal.disabled_indices, [0, 2, 8]);
+        let pause = config
+            .bindings
+            .iter()
+            .position(|binding| binding.action == "toggle-pause")
+            .unwrap();
+        let proposal = config.preview_reassignment(1).unwrap();
+        assert_eq!(proposal.disabled_indices, [0, 2, pause]);
         assert!(proposal.config.bindings[1].enabled);
         assert_eq!(proposal.config.bindings[1].shortcut, "Super+Semicolon");
         assert!(!proposal.config.bindings[3].enabled);
