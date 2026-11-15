@@ -389,17 +389,19 @@
         }
     }
     async function refresh(focus = null) {
-        if (!native) return;
-        if (choice || destination || browserEdit || deletingBrowser) { refreshPending=true; return; }
+        if (!native) return false;
+        if (choice || destination || browserEdit || deletingBrowser) { refreshPending=true; return false; }
         const sequence=++request;
         try {
             const next=await native.core.invoke("get_saved_browsers");
             if (sequence === request) {
-                if (choice || destination || browserEdit || deletingBrowser) { refreshPending=true; return; }
+                if (choice || destination || browserEdit || deletingBrowser) { refreshPending=true; return false; }
                 store=next; render();
                 if (focus) [...list.children].find(card => card.dataset.profileId === focus.profileId)?.querySelector(`[data-action="${focus.action}"]`)?.focus();
+                return true;
             }
         } catch (error) { if (sequence === request) feedback(String(error?.message || error), true); }
+        return false;
     }
     document.addEventListener("click", event => {
         if (choice && !choice.panel.contains(event.target) && !choice.trigger.contains(event.target)) closeChoice();
@@ -409,6 +411,17 @@
     });
     document.querySelector("#show-workspaces").addEventListener("click", () => refresh());
     window.addEventListener("warp-saved-browsers-updated", () => refresh());
+    window.addEventListener("warp-edit-saved-browser", async event => {
+        if (browserEdit) { editorFeedback("Finish or cancel this edit before opening another saved browser.", true); return; }
+        if (destination) { dialogFeedback("Finish or cancel this choice before opening another saved browser.", true); return; }
+        if (deletingBrowser) { feedback("Wait for the current deletion to finish, then try again.", true); return; }
+        closeChoice({flush:false});
+        if (!await refresh()) return;
+        const profile=store?.profiles.find(item => item.id === event.detail);
+        const card=[...list.children].find(item => item.dataset.profileId === event.detail);
+        if (!profile || !card) { feedback("That saved browser is no longer available.", true); return; }
+        openBrowserEdit(profile, card.querySelector('[data-action="edit"]'));
+    });
     window.addEventListener("warp-browser-sync-request", async () => {
         await refresh();
         const target=list.querySelector('[data-action="sync"]') || document.querySelector("#saved-browsers-heading");

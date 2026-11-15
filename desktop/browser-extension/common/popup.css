@@ -46,7 +46,10 @@ p { margin:0; }
 .workspace-contents > li, .tab-list > li { padding:3px 0; overflow-wrap:anywhere; }
 .tab-list small { display:block; color:#b8afa3; overflow-wrap:anywhere; }
 .row-count { margin-left:auto; white-space:nowrap; color:#b8afa3; font-size:12px; }
-.rename-button { padding:3px 5px; border-color:transparent; background:transparent; color:#b8afa3; font-size:17px; line-height:1; }
+.row-icon { display:grid; place-items:center; flex:none; width:28px; height:28px; padding:4px; border-color:transparent; background:transparent; color:#b8afa3; }
+.row-icon svg { width:18px; height:18px; }
+.row-icon.danger-icon, .danger-button { color:#e7a097; }
+.danger-button { border-color:#b76e68; }
 .row-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
 .row-actions button { padding:6px 8px; font-size:12px; }
 .row-actions button[data-profile-hint] { position:relative; }

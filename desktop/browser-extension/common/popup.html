@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Window Warp</title><link rel="stylesheet" href="popup.css?v=019-ui"><script defer src="popup.js?v=019-ui"></script></head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Window Warp</title><link rel="stylesheet" href="popup.css?v=019-item-actions"><script defer src="popup.js?v=019-item-actions"></script></head>
 <body>
   <header class="toolbar" aria-label="Browser connection">
     <label class="toggle-button"><input id="connection" type="checkbox" role="switch"><span id="connection-label">Connect</span></label>
@@ -60,7 +60,12 @@
       <p id="open-here-description" class="hint"></p>
       <div class="footer-actions"><button id="open-here-confirm" class="primary" type="button">Open and link</button><button id="open-here-cancel" type="button">Cancel</button></div>
     </section>
-    <form id="rename-form" class="editor" hidden><h2>Rename saved browser</h2><label for="rename-name">Name</label><input id="rename-name" maxlength="240" autocomplete="off"><p id="rename-feedback" class="feedback" role="status" aria-live="polite"></p><div class="footer-actions"><button class="primary" type="submit">Save name</button><button id="rename-cancel" type="button">Cancel</button></div></form>
+    <section id="delete-review" class="editor" hidden aria-labelledby="delete-title">
+      <h2 id="delete-title">Delete saved item?</h2>
+      <p id="delete-description" class="hint"></p>
+      <p id="delete-feedback" class="feedback" role="status" aria-live="polite"></p>
+      <div class="footer-actions"><button id="delete-cancel" type="button">Keep it</button><button id="delete-confirm" class="danger-button" type="button">Delete</button></div>
+    </section>
   </section>
   <div id="status-toast" class="status-toast" hidden>
     <p id="status" role="status" aria-live="polite"></p>

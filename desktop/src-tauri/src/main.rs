@@ -715,6 +715,10 @@ async fn restore_destination(
     tauri::async_runtime::spawn_blocking(move || {
         use std::sync::atomic::Ordering;
         let runtime = app.state::<Runtime>();
+        // Admission and reading the saved profile share the same lock as
+        // extension deletion. A delete can neither slip into an admitted
+        // restore nor leave an already-deleted profile queued to open.
+        let admission = runtime.workspace_io.lock().map_err(|error| error.to_string())?;
         if runtime.restoring.swap(true, Ordering::SeqCst) {
             return Err("A workspace is already being restored.".into());
         }
@@ -733,6 +737,7 @@ async fn restore_destination(
             .find(|p| p.id == id)
             .cloned()
             .ok_or("Workspace no longer exists.")?;
+        drop(admission);
         if profile.platform != std::env::consts::OS {
             return Err("This workspace was captured on another operating system. Import or adapt its app commands before launching it here.".into());
         }

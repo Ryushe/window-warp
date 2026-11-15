@@ -3,8 +3,8 @@
 - **Status:** 0.1.9 candidate checkpoint; native KDE, package, physical-key and release gates remain open.
 - **Base:** `v0.1.8` (`555b9f7`); prior follow-up checkpoint `adf1578`.
 - **Working ref:** `codex/window-warp-018-followup` in the attached worktree.
-- **Implementation checkpoint:** `796a2c0`; the popup layout and feedback
-  follow-up is in the current worktree/next checkpoint.
+- **Implementation checkpoint:** `3e734de`; extension item editing and deletion
+  are in the current worktree/next checkpoint.
 - **Intended integration target:** `refs/heads/main`. The target was fetched at
   `555b9f7`; fetch and reconcile again before integration. The original checkout
   contains unrelated changes and has not been altered.
@@ -20,6 +20,10 @@ challenge. Legacy plaintext is rejected and old pairing secrets rotate once.
 Older prepared development extensions require a manual reload, then a new code.
 The desktop defaults to the published Firefox Add-ons listing even when no
 build-time URL override is set; development-install controls remain opt-in.
+Saved browsers and workspaces have compact edit-in-Window-Warp and confirmed
+delete controls in the extension. Deletes require the reviewed item revision,
+leave open windows alone, and clear its saved sync ownership. Editing routes to
+the matching desktop editor without silently replacing an existing draft.
 
 The workspace shortcut opens a searchable popup on tap and an ordered radial of
 up to eight user-selected favorites on hold. The same safe workspace-open flow
@@ -57,9 +61,9 @@ ABI and distribution-specific package requirements visible.
   300-pixel viewport, so a viewport-based minimum trapped the popup there; the
   desktop layout uses a 360-pixel minimum. A desktop host that forcibly limits
   the actual popup below that minimum may still clip and needs further testing.
-- On Windows, the complete JavaScript suite passed 447 tests and `npm run check`
-  passed. The full native suite passed 219 tests with nine opt-in tests ignored;
-  all 73 subsequently changed bridge tests passed separately. A prior full run
+- On Windows, the complete JavaScript suite passed 459 tests and `npm run check`
+  passed. The full native suite passed 221 tests with nine opt-in tests ignored;
+  all 75 bridge tests passed separately. A prior full run
   had one owned-window test fail with Windows OS error 8; it passed on rerun.
 - Firefox capture from the extension currently requires a selected, verifiable
   profile. Chromium-family capture can still infer the wrong executable/profile
@@ -67,12 +71,18 @@ ABI and distribution-specific package requirements visible.
   browser window and conservatively clears potentially affected bindings; those
   windows require a fresh destination choice. These are release limitations,
   not evidence that native restores automatically retain all window bindings.
-- A 0.1.9 Windows preview and a separate temporary Firefox profile are running.
-  Only the popup source in `preview-019/firefox-sync-final/extension` was updated
-  for the latest UI review; the desktop executable still embeds its earlier
-  extension source and must be rebuilt before release. Nothing was submitted or
-  published. A staged Firefox extension passed `web-ext lint` with zero errors,
-  notices, or warnings.
+- An independent review checked delete revision conflicts, restore admission,
+  sync-owner cleanup, editor routing and draft preservation. On Windows, 75
+  browser bridge tests passed. A disposable Firefox fixture exercised both item
+  lists, delete cancellation, stale-revision retry and the red trash icons;
+  its background was a stub. Firefox extension lint reported no errors, notices
+  or warnings.
+- The updated 0.1.9 Windows preview and a separate temporary Firefox profile are
+  running. The preview extension uses a one-time, preview-only reload helper to
+  activate its updated background; Firefox keeps the pairing but clears the
+  browser-session sync destination, so it must be chosen again. The release
+  source does not contain this helper. A release build and remaining release
+  gates are still required. Nothing was submitted or published.
 - A completed native opener operation can be replaced by a second operation for
   the same extension client before the first 500 ms status poll reads it. The
   first opener may then report that its operation is unavailable despite having

@@ -2775,6 +2775,59 @@ fn require_revision<T: Serialize>(value: &T, expected: &str) -> Result<(), Strin
     check_revision(value, expected)
 }
 
+fn extension_profile_index(
+    store: &crate::workspaces::WorkspaceStore,
+    id: &str,
+    browser: Option<BrowserKind>,
+) -> Result<usize, String> {
+    let index = store
+        .profiles
+        .iter()
+        .position(|profile| profile.id == id)
+        .ok_or("That item no longer exists. Refresh the list and try again.")?;
+    if let Some(kind) = browser {
+        let profile = &store.profiles[index];
+        if !matches!(profile.items.as_slice(), [item] if item.browser.as_ref().is_some_and(|saved| saved.kind == kind))
+        {
+            return Err("Choose a saved browser for this extension.".into());
+        }
+    }
+    Ok(index)
+}
+
+fn delete_reviewed_extension_profile(
+    store: &mut crate::workspaces::WorkspaceStore,
+    id: &str,
+    expected: &str,
+    browser: Option<BrowserKind>,
+) -> Result<(), String> {
+    let index = extension_profile_index(store, id, browser)?;
+    if expected.is_empty() || revision(&store.profiles[index])? != expected {
+        return Err("This item changed. Cancel and review it again before deleting.".into());
+    }
+    store.profiles.remove(index);
+    Ok(())
+}
+
+fn forget_deleted_destination(config: &mut Config, id: &str) -> bool {
+    let before = (
+        config.active.len(),
+        config.opened.len(),
+        config.browser_bindings.len(),
+    );
+    config.active.retain(|_, active| active.id != id);
+    config.opened.remove(id);
+    config
+        .browser_bindings
+        .retain(|binding| binding.destination_id != id);
+    before
+        != (
+            config.active.len(),
+            config.opened.len(),
+            config.browser_bindings.len(),
+        )
+}
+
 fn save_workspace_from_extension(
     app: &AppHandle,
     request: &Request,
@@ -3245,6 +3298,10 @@ fn handle(
         "get-saved-tabs",
         "get-workspace-items",
         "rename-saved-browser",
+        "edit-saved-browser",
+        "edit-workspace",
+        "delete-saved-browser",
+        "delete-workspace",
         "open-saved-browser",
         "open-workspace",
         "operation-status",
@@ -3390,6 +3447,70 @@ fn handle(
     }
     if request.action == "open-workspace" || request.action == "open-saved-browser" {
         return open_from_extension(app, &request, &client_id);
+    }
+    if [
+        "edit-saved-browser",
+        "edit-workspace",
+        "delete-saved-browser",
+        "delete-workspace",
+    ]
+    .contains(&request.action.as_str())
+    {
+        let saved_browser = request.action.ends_with("saved-browser");
+        let deleting = request.action.starts_with("delete-");
+        let id = if saved_browser {
+            &request.saved_browser_id
+        } else {
+            &request.workspace_id
+        };
+        let runtime = app.state::<crate::Runtime>();
+        let guard = runtime
+            .workspace_io
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if deleting && runtime.restoring.load(Ordering::SeqCst) {
+            return Err("Wait for the workspace to finish opening, then try again.".into());
+        }
+        let mut store = if saved_browser {
+            crate::workspaces::load_saved_browsers(app)?
+        } else {
+            crate::workspaces::load(app)?
+        };
+        let kind = saved_browser.then_some(request.browser);
+        if !deleting {
+            extension_profile_index(&store, id, kind)?;
+            drop(guard);
+            crate::app_actions::edit_workspace_item(app, id, saved_browser)?;
+            return Ok(serde_json::json!({"opened":true}));
+        }
+        delete_reviewed_extension_profile(&mut store, id, &request.expected_revision, kind)?;
+        if saved_browser {
+            crate::workspaces::save_saved_browsers(app, &store)?;
+        } else {
+            crate::workspaces::save(app, &store)?;
+        }
+        let mut warning = None;
+        if let Ok(mut state) = bridge.state.lock() {
+            let mut config = state.config.clone();
+            if forget_deleted_destination(&mut config, id) {
+                if write_config(app, &config).is_err() {
+                    warning = Some("The item was deleted, but its sync links could not be cleared permanently. Reconnect the browser before syncing.");
+                }
+                state.config = config;
+            }
+            for destinations in state.live_destinations.values_mut() {
+                destinations.retain(|_, (destination_id, _)| destination_id != id);
+            }
+        } else {
+            warning = Some("The item was deleted, but its sync links could not be cleared. Reconnect the browser before syncing.");
+        }
+        drop(guard);
+        if saved_browser {
+            let _ = app.emit("warp-saved-browsers-updated", ());
+        } else {
+            let _ = app.emit("warp-workspaces-updated", id.clone());
+        }
+        return Ok(serde_json::json!({"deleted":true,"warning":warning}));
     }
     if request.action == "get-workspace-items" {
         let runtime = app.state::<crate::Runtime>();
@@ -3623,7 +3744,7 @@ fn handle(
                 .filter(|(_, item)| is_browser_kind(item, request.browser))
                 .map(|(index, item)| serde_json::json!({"index":index,"label":browser_item_label(workspace, index),"revision":revision(item).unwrap_or_default()}))
                 .collect();
-            serde_json::json!({"id":workspace.id,"name":workspace.name,"items":items,"windowCount":workspace.items.len()})
+            serde_json::json!({"id":workspace.id,"name":workspace.name,"items":items,"windowCount":workspace.items.len(),"revision":revision(workspace).unwrap_or_default()})
         })
         .collect();
     let saved_choices: Vec<_> = saved_browsers
@@ -5266,6 +5387,110 @@ mod tests {
             terminal: None,
             capture_note: String::new(),
         }
+    }
+
+    #[test]
+    fn extension_delete_requires_the_reviewed_item_and_matching_browser() {
+        let mut browser_item = item("browser-window", "Browser", 0);
+        browser_item.browser = Some(Browser {
+            kind: BrowserKind::Firefox,
+            profile_path: String::new(),
+            profile_name: String::new(),
+            tabs: vec![Tab {
+                url: "https://example.test/".into(),
+                title: "Example".into(),
+            }],
+            active_tab: 1,
+        });
+        let mut store = crate::workspaces::WorkspaceStore {
+            version: 1,
+            profiles: vec![
+                crate::workspaces::Workspace {
+                    id: "first".into(),
+                    name: "First".into(),
+                    platform: String::new(),
+                    items: vec![browser_item],
+                },
+                crate::workspaces::Workspace {
+                    id: "second".into(),
+                    name: "Second".into(),
+                    platform: String::new(),
+                    items: vec![item("other", "Other", 20)],
+                },
+            ],
+        };
+        let expected = revision(&store.profiles[0]).unwrap();
+        assert!(delete_reviewed_extension_profile(
+            &mut store,
+            "first",
+            "",
+            Some(BrowserKind::Firefox)
+        )
+        .is_err());
+        assert!(delete_reviewed_extension_profile(
+            &mut store,
+            "first",
+            &expected,
+            Some(BrowserKind::Chromium)
+        )
+        .is_err());
+        store.profiles[0].name = "Changed".into();
+        assert!(delete_reviewed_extension_profile(
+            &mut store,
+            "first",
+            &expected,
+            Some(BrowserKind::Firefox)
+        )
+        .is_err());
+        assert_eq!(store.profiles.len(), 2);
+        let current = revision(&store.profiles[0]).unwrap();
+        delete_reviewed_extension_profile(
+            &mut store,
+            "first",
+            &current,
+            Some(BrowserKind::Firefox),
+        )
+        .unwrap();
+        assert_eq!(store.profiles.len(), 1);
+        let remaining = revision(&store.profiles[0]).unwrap();
+        delete_reviewed_extension_profile(&mut store, "second", &remaining, None).unwrap();
+        assert!(store.profiles.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_destination_forgets_only_its_sync_owners() {
+        let active = |id: &str| Active {
+            id: id.into(),
+            targets: vec![],
+            saved: vec![],
+        };
+        let mut config = Config::default();
+        config.active.insert("desktop-a".into(), active("first"));
+        config.active.insert("desktop-b".into(), active("second"));
+        config.opened.insert("first".into(), active("first"));
+        config.opened.insert("second".into(), active("second"));
+        config.browser_bindings.push(test_browser_binding(
+            "client",
+            "session",
+            1,
+            "first",
+            &item("one", "One", 0),
+        ));
+        config.browser_bindings.push(test_browser_binding(
+            "client",
+            "session",
+            2,
+            "second",
+            &item("two", "Two", 0),
+        ));
+        assert!(forget_deleted_destination(&mut config, "first"));
+        assert!(!config.active.contains_key("desktop-a"));
+        assert!(!config.opened.contains_key("first"));
+        assert_eq!(config.browser_bindings.len(), 1);
+        assert_eq!(config.browser_bindings[0].destination_id, "second");
+        assert!(config.active.contains_key("desktop-b"));
+        assert!(config.opened.contains_key("second"));
+        assert!(!forget_deleted_destination(&mut config, "first"));
     }
     fn snapshot() -> Snapshot {
         Snapshot {

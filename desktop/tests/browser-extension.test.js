@@ -310,6 +310,15 @@ test("opening Workspaces sends no browser tabs", async () => {
     const call=e.calls.find(call=>call.body.action==='open-workspaces');
     assert.deepEqual(call.body.windows,[]);
 });
+
+test("editing or deleting saved items does not read open browser tabs", async () => {
+    const e=await fixture(true), before=e.windowReads;
+    for (const action of ["edit-saved-browser", "edit-workspace", "delete-saved-browser", "delete-workspace"]) {
+        await e.send(action,{savedBrowserId:"saved",workspaceId:"workspace",expectedRevision:"reviewed"});
+        assert.deepEqual(e.calls.findLast(call=>call.body.action===action).body.windows,[]);
+    }
+    assert.equal(e.windowReads,before);
+});
 for (const firefox of [false, true]) {
     test(`${firefox ? "Firefox" : "Chromium"} opens saved tabs and links the current window`, async () => {
         const e=await fixture(firefox), created=[];
@@ -961,7 +970,7 @@ async function libraryPopup(overrides = {}) {
     const status={libraryVersion:1,destination:"Focus",destinationId:"focus",hasOwners:true,live:false,profiles:[],savedBrowsers:[
         {id:"research",name:"Research",tabCount:4,revision:"profile-r",itemRevision:"item-r"},
         {id:"reading",name:"Reading",tabCount:2,revision:"profile-b",itemRevision:"item-b"}
-    ],workspaces:[{id:"focus",name:"Focus",windowCount:3,items:[{index:0,label:"First browser",revision:"a"},{index:2,label:"Second browser",revision:"b"}]},{id:"empty",name:"Home",windowCount:1,items:[]}]};
+    ],workspaces:[{id:"focus",name:"Focus",windowCount:3,revision:"workspace-r",items:[{index:0,label:"First browser",revision:"a"},{index:2,label:"Second browser",revision:"b"}]},{id:"empty",name:"Home",windowCount:1,revision:"home-r",items:[]}]};
     let reads=0;
     const api={storage:{local:{async get(){return {...data};},async set(values){Object.assign(data,values);}}},
         windows:{async getCurrent(){return {id:7,incognito:false};},async getAll(){reads++;return [{id:7,incognito:false,tabs:[{active:true,url:"https://example.test/",title:"Example"}]}];}},
@@ -1308,14 +1317,102 @@ test("saving current tabs can create a browser-only workspace and opt into linki
     assert.equal(document.querySelector("#workspaces-panel").hidden,false);
 });
 
-test("renaming uses the displayed revision and preserves an error for a changed record", async () => {
-    const e=await libraryPopup({"rename-saved-browser":()=>({error:"The saved tabs changed. Reopen the chooser."})}), {document,window}=e;
-    document.querySelector("#saved-browser-list .rename-button").click();
-    document.querySelector("#rename-name").value="New name";
-    document.querySelector("#rename-form").dispatchEvent(new window.Event("submit",{cancelable:true})); await tick();
-    assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.action==="rename-saved-browser").options)),{savedBrowserId:"research",name:"New name",expectedRevision:"profile-r"});
-    assert.equal(document.querySelector("#rename-form").hidden,false);
-    assert.match(document.querySelector("#rename-feedback").textContent,/changed/);
+test("saved browsers and workspaces open their matching editor in Window Warp", async () => {
+    const e=await libraryPopup(), {document}=e;
+    const edit=document.querySelector('#saved-browser-list [data-action="edit"]');
+    assert.match(edit.getAttribute("aria-label"),/Research.*Window Warp/);
+    assert.ok(edit.querySelector("svg"));
+    edit.click(); await tick();
+    assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.action==="edit-saved-browser").options)),{savedBrowserId:"research"});
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector('#workspace-list [data-action="edit"]').click(); await tick();
+    assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.action==="edit-workspace").options)),{workspaceId:"focus"});
+    assert.equal(e.reads,0);
+});
+
+for (const kind of ["saved", "workspace"]) {
+    test(`${kind} deletion requires confirmation and uses the reviewed revision`, async () => {
+        const action=kind === "saved" ? "delete-saved-browser" : "delete-workspace";
+        const e=await libraryPopup({[action]:(_request,status)=>{
+            if (kind === "saved") status.savedBrowsers=status.savedBrowsers.filter(item=>item.id !== "research");
+            else status.workspaces=status.workspaces.filter(item=>item.id !== "focus");
+            return {deleted:true};
+        }}), {document,window}=e;
+        if (kind === "workspace") document.querySelector("#workspaces-tab").click();
+        const list=kind === "saved" ? "#saved-browser-list" : "#workspace-list";
+        const remove=document.querySelector(`${list} [data-action="delete"]`);
+        assert.ok(remove.querySelector("svg")); assert.ok(remove.classList.contains("danger-icon"));
+        remove.click();
+        assert.equal(document.querySelector("#delete-review").hidden,false);
+        assert.match(document.querySelector("#delete-description").textContent,/Open windows/);
+        document.querySelector("#delete-cancel").click();
+        assert.equal(e.calls.some(call=>call.action===action),false);
+        document.querySelector(`${list} [data-action="delete"]`).click();
+        const escape=new window.Event("keydown",{bubbles:true,cancelable:true}); escape.key="Escape"; document.dispatchEvent(escape);
+        assert.equal(document.querySelector("#delete-review").hidden,true);
+        assert.equal(e.calls.some(call=>call.action===action),false);
+        document.querySelector(`${list} [data-action="delete"]`).click();
+        document.querySelector("#delete-confirm").click(); for(let i=0;i<5;i++) await tick();
+        const expected=kind === "saved" ? {savedBrowserId:"research",expectedRevision:"profile-r"} : {workspaceId:"focus",expectedRevision:"workspace-r"};
+        assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.action===action).options)),expected);
+        assert.equal(document.querySelector("#delete-review").hidden,true);
+        assert.equal([...document.querySelectorAll(`${list} .library-row`)].some(row=>row.dataset.itemId === (kind === "saved" ? "research" : "focus")),false);
+        assert.equal(e.reads,0);
+    });
+}
+
+test("deletion keeps its confirmation open when the saved item changed", async () => {
+    const e=await libraryPopup({"delete-saved-browser":()=>({error:"This item changed. Cancel and review it again before deleting."})}), {document}=e;
+    document.querySelector('#saved-browser-list [data-action="delete"]').click();
+    document.querySelector("#delete-confirm").click(); for(let i=0;i<4;i++) await tick();
+    assert.equal(document.querySelector("#delete-review").hidden,false);
+    assert.match(document.querySelector("#delete-feedback").textContent,/changed/);
+    assert.equal(document.querySelector("#delete-confirm").disabled,false);
+});
+
+test("after a stale delete is rejected the next confirmation reviews the refreshed item", async () => {
+    let attempts=0;
+    const e=await libraryPopup({"delete-saved-browser":(_request,status)=>{
+        if (++attempts === 1) {
+            status.savedBrowsers=status.savedBrowsers.map(item=>item.id === "research" ? {...item,revision:"new-revision",tabCount:5} : item);
+            return {error:"This item changed. Cancel and review it again before deleting."};
+        }
+        status.savedBrowsers=status.savedBrowsers.filter(item=>item.id !== "research");
+        return {deleted:true};
+    }}), {document}=e;
+    document.querySelector('#saved-browser-list [data-action="delete"]').click();
+    document.querySelector("#delete-confirm").click(); for(let i=0;i<5;i++) await tick();
+    document.querySelector("#delete-cancel").click();
+    document.querySelector('#saved-browser-list [data-action="delete"]').click();
+    document.querySelector("#delete-confirm").click(); for(let i=0;i<5;i++) await tick();
+    assert.equal(e.calls.filter(call=>call.action==="delete-saved-browser").at(-1).options.expectedRevision,"new-revision");
+    assert.equal(document.querySelector("#delete-review").hidden,true);
+});
+
+test("a pending deletion cannot be submitted or cancelled twice", async () => {
+    let finish;
+    const e=await libraryPopup({"delete-workspace":()=>new Promise(resolve=>{finish=resolve;})}), {document}=e;
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector('#workspace-list [data-action="delete"]').click();
+    document.querySelector("#delete-confirm").click(); document.querySelector("#delete-confirm").click();
+    document.querySelector("#delete-cancel").click(); await tick();
+    assert.equal(e.calls.filter(call=>call.action==="delete-workspace").length,1);
+    assert.equal(document.querySelector("#delete-review").hidden,false);
+    finish({error:"The workspace could not be saved."}); await tick();
+    assert.match(document.querySelector("#delete-feedback").textContent,/could not be saved/);
+    assert.equal(document.querySelector("#delete-cancel").disabled,false);
+});
+
+test("a completed deletion surfaces a sync-cleanup warning without inviting a retry", async () => {
+    const e=await libraryPopup({"delete-saved-browser":(_request,status)=>{
+        status.savedBrowsers=status.savedBrowsers.filter(item=>item.id !== "research");
+        return {deleted:true,warning:"Reconnect the browser before syncing."};
+    }}), {document}=e;
+    document.querySelector('#saved-browser-list [data-action="delete"]').click();
+    document.querySelector("#delete-confirm").click(); for(let i=0;i<5;i++) await tick();
+    assert.equal(document.querySelector("#delete-review").hidden,true);
+    assert.match(document.querySelector("#status").textContent,/Deleted Research.*Reconnect/);
+    assert.equal(document.querySelector("#status-toast").classList.contains("error"),true);
 });
 
 test("opening a workspace waits for the background operation without sending tab snapshots", async () => {

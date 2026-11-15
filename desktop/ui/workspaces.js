@@ -37,10 +37,12 @@
     let currentCapture = null;
     let latestCaptureId = 0;
     let queuedWorkspaceRequest = null;
+    const queuedEditRequests = [];
     let browserUpdatePending = false;
     let browserUpdateSequence = 0;
     let browserUpdateUnknown = false;
     const browserUpdatedIds = new Set();
+    const deletedWorkspaceIds = new Set();
     let ignoredBrowserTabs = new Set();
     let browserBridgeStatus = null;
     let bridgeStatusRequest = 0;
@@ -511,6 +513,8 @@
                 const request = queuedWorkspaceRequest;
                 queuedWorkspaceRequest = null;
                 receiveWorkspaceRequest(request);
+            } else if (queuedEditRequests.length) {
+                receiveWorkspaceRequest(queuedEditRequests.shift());
             } else if (pendingTabRefresh && draft) {
                 pendingTabRefresh = false;
                 refreshDraftTabs();
@@ -723,6 +727,7 @@
                 browserUpdatePending = false;
                 browserUpdateUnknown = false;
                 browserUpdatedIds.clear();
+                deletedWorkspaceIds.clear();
             }
         }
     }
@@ -1646,10 +1651,13 @@
         inlineStatus("#workspace-save-status", "Saving workspace…");
         perform(async () => {
             const draftChanged = () => editingId && (browserUpdateUnknown || browserUpdatedIds.has(editingId));
-            if (browserUpdatePending && draftChanged()) throw new Error("Browser URLs changed while this draft was open. Cancel and reopen the workspace to avoid overwriting them.");
+            const changedMessage = () => deletedWorkspaceIds.has(editingId)
+                ? "This workspace was deleted while the draft was open. Cancel and reopen the workspace list before saving."
+                : "Browser URLs changed while this draft was open. Cancel and reopen the workspace to avoid overwriting them.";
+            if (browserUpdatePending && draftChanged()) throw new Error(changedMessage());
             if (browserUpdatePending) {
                 await refreshPendingWorkspaceStore();
-                if (browserUpdatePending && draftChanged()) throw new Error("Browser URLs changed while this draft was open. Cancel and reopen the workspace to avoid overwriting them.");
+                if (browserUpdatePending && draftChanged()) throw new Error(changedMessage());
             }
             const profile = clone(draft);
             profile.name = select("#workspace-name").value.trim();
@@ -1743,6 +1751,10 @@
         else if (["update-workspace", "workspace-capture-failed"].includes(request.action)) inlineStatus("#workspace-status", "");
         if (working) {
             if (request.action === "sync-browser") inlineStatus("#workspace-status", "Finish the current operation, then try the browser sync shortcut again.", true);
+            if (["edit-workspace", "edit-saved-browser"].includes(request.action)) {
+                queuedEditRequests.push(request);
+                inlineStatus("#workspace-status", "Opening the editor after the current operation finishes.");
+            }
             if (["update-workspace", "workspace-capture-failed"].includes(request.action) && (!queuedWorkspaceRequest || (request.captureId || 0) >= (queuedWorkspaceRequest.captureId || 0))) queuedWorkspaceRequest = request;
             return;
         }
@@ -1768,6 +1780,20 @@
                 }
                 displayWorkspaceSurface("library");
                 focusWhenReady(() => window.dispatchEvent(new window.CustomEvent("warp-browser-sync-request")));
+                return;
+            }
+            if (request.action === "edit-workspace" || request.action === "edit-saved-browser") {
+                if (selectingWorkspaceItems) { inlineStatus("#workspace-status", "Finish selecting items before editing.", true); return; }
+                if (request.action === "edit-saved-browser") {
+                    displayWorkspaceSurface("library");
+                    focusWhenReady(() => window.dispatchEvent(new window.CustomEvent("warp-edit-saved-browser", {detail:request.id})));
+                    return;
+                }
+                if (!draft) { store = await native.core.invoke("get_workspaces"); render(); }
+                const profile = store.profiles.find(item => item.id === request.id);
+                const card = savedWorkspaceCard(request.id);
+                if (!profile || !card) { inlineStatus("#workspace-status", "That workspace is no longer available.", true); return; }
+                displayWorkspaceSurface("library"); requestWorkspaceEdit(card, profile);
                 return;
             }
             if (request.action !== "update-workspace") {
@@ -1825,17 +1851,24 @@
     const bridgePoll = window.setInterval?.(() => { if (native && draft && !select("#workspaces-page").hidden && draft.items.some(isBrowserItem)) refreshBridgeStatus(); }, 15000);
     bridgePoll?.unref?.();
     window.addEventListener("warp-desktop-changed", () => { if (!select("#workspaces-page").hidden) { refreshWorkspaceLocations(); refreshDisplayContext(); } });
-    window.addEventListener("warp-browser-updated", event => {
+    function workspaceUpdated(event, deleted = false) {
         browserUpdateSequence++;
         browserUpdatePending = true;
-        if (typeof event.detail === "string" && event.detail) browserUpdatedIds.add(event.detail);
+        if (typeof event.detail === "string" && event.detail) {
+            browserUpdatedIds.add(event.detail);
+            if (deleted) deletedWorkspaceIds.add(event.detail);
+        }
         else browserUpdateUnknown = true;
         if (draft && editingId && (browserUpdateUnknown || browserUpdatedIds.has(editingId))) {
-            const message = "Browser URLs changed while this draft was open. Cancel and reopen it to keep the newer URLs.";
+            const message = deletedWorkspaceIds.has(editingId)
+                ? "This workspace was deleted while the draft was open. Cancel and reopen the workspace list before saving."
+                : "Browser URLs changed while this draft was open. Cancel and reopen it to keep the newer URLs.";
             inlineStatus("#workspace-save-status", message, true);
         }
         else if (!draft) refreshBrowserUpdate();
-    });
+    }
+    window.addEventListener("warp-browser-updated", event => workspaceUpdated(event));
+    window.addEventListener("warp-workspaces-updated", event => workspaceUpdated(event, true));
     select("#show-workspaces").addEventListener("click", async () => {
         showPage("workspaces");
         refreshWorkspaceLocations();

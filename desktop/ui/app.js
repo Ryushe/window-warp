@@ -695,6 +695,7 @@ async function init() {
         });
         await native.event.listen("warp-control", receiveControl);
         await native.event.listen("warp-browser-updated", (event) => window.dispatchEvent(new CustomEvent("warp-browser-updated", {detail:event.payload})));
+        await native.event.listen("warp-workspaces-updated", (event) => window.dispatchEvent(new CustomEvent("warp-workspaces-updated", {detail:event.payload})));
         await native.event.listen("warp-saved-browsers-updated", () => window.dispatchEvent(new CustomEvent("warp-saved-browsers-updated")));
         await native.event.listen("warp-desktop-changed", () => window.dispatchEvent(new CustomEvent("warp-desktop-changed")));
         await native.event.listen("warp-error", (event) => showAppAlert(event.payload));

@@ -196,7 +196,7 @@ async function snapshotRequest(action, options) {
         } : null;
         const result = await secureSnapshot(token, async () => {
             const sessionId = await browserSessionId();
-            const open = ["poll", "status", "link-current", "forget-window", "disconnect", "set-live", "create-workspace", "open-workspaces", "get-saved-tabs", "get-workspace-items", "rename-saved-browser", "open-saved-browser", "open-workspace", "operation-status", "focus-result"].includes(action) ? [] : await api.windows.getAll({populate:true, windowTypes:["normal"]});
+            const open = ["poll", "status", "link-current", "forget-window", "disconnect", "set-live", "create-workspace", "open-workspaces", "get-saved-tabs", "get-workspace-items", "rename-saved-browser", "edit-saved-browser", "edit-workspace", "delete-saved-browser", "delete-workspace", "open-saved-browser", "open-workspace", "operation-status", "focus-result"].includes(action) ? [] : await api.windows.getAll({populate:true, windowTypes:["normal"]});
             // A closed window may be restored under a different ID even in the
             // same session. Quarantine all tabs until the user reviews recovery.
             const windows = open.filter(window => !window.incognito && !closingWindows.has(window.id)
@@ -474,7 +474,7 @@ api.storage.onChanged.addListener(changes => { if (changes.liveSharing?.newValue
 api.alarms.onAlarm.addListener(alarm => { if (alarm.name === "connection") return poll(); });
 const blockedWhileOpening = new Set(["snapshot", "update", "save-browser", "save-workspace", "sync-current", "update-elsewhere", "link-current", "open-saved-browser", "open-workspace", "create-workspace", "set-live", "disconnect"]);
 api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (!["status", "open-guard-state", "snapshot", "update", "disconnect", "set-live", "save-browser", "save-workspace", "sync-current", "suggest-sync", "update-elsewhere", "link-current", "get-saved-tabs", "get-workspace-items", "open-saved-in-current", "open-saved-in-new", "rename-saved-browser", "open-saved-browser", "open-workspace", "operation-status", "create-workspace", "open-workspaces"].includes(message?.action)) return false;
+    if (!["status", "open-guard-state", "snapshot", "update", "disconnect", "set-live", "save-browser", "save-workspace", "sync-current", "suggest-sync", "update-elsewhere", "link-current", "get-saved-tabs", "get-workspace-items", "open-saved-in-current", "open-saved-in-new", "rename-saved-browser", "edit-saved-browser", "edit-workspace", "delete-saved-browser", "delete-workspace", "open-saved-browser", "open-workspace", "operation-status", "create-workspace", "open-workspaces"].includes(message?.action)) return false;
     const options = message.action === "snapshot" ? {explicit:true} : (message.options || {});
     const blockedDuringOpen = blockedWhileOpening.has(message.action) && message.action !== "disconnect" && !(message.action === "set-live" && options.live === false);
     const run = async () => {

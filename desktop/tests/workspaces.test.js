@@ -1054,11 +1054,11 @@ async function editor({profiles = [], savedBrowsers = null, failBrowserDeletes =
         set(value){this.querySelectorAll("option").forEach(o => o.removeAttribute("selected")); [...this.querySelectorAll("option")].find(o=>o.value===value)?.setAttribute("selected","");}
     });
     const calls = [];
-    let stored = {version:1, profiles:structuredClone(profiles)};
+    let stored = {version:1, profiles:structuredClone(profiles)}, workspaceReadGate = null;
     let storedBrowsers = {version:1, profiles:structuredClone(savedBrowsers || [])};
     window.__TAURI__ = {core:{invoke:async(command,args) => {
         calls.push({command,args:structuredClone(args)});
-        if (command === "get_workspaces") {if(failLoad) throw "Unreadable workspace file"; return structuredClone(stored);}
+        if (command === "get_workspaces") {if(workspaceReadGate) await workspaceReadGate; if(failLoad) throw "Unreadable workspace file"; return structuredClone(stored);}
         if (command === "get_status") return {platform:currentPlatform};
         if (command === "get_config") return {settings:structuredClone(displaySettings)};
         if (command === "get_monitors") return structuredClone(monitorOptions);
@@ -1101,7 +1101,7 @@ async function editor({profiles = [], savedBrowsers = null, failBrowserDeletes =
         throw new Error(command);
     }}};
     vm.runInNewContext(source + (savedBrowsers ? savedBrowserSource : ""),{window,document,...timers});
-    const result = {window,document,calls,stored:()=>stored,storedBrowsers:()=>storedBrowsers,replaceStored:value=>{stored=structuredClone(value);},replaceStoredBrowsers:value=>{storedBrowsers=structuredClone(value);},setBridgeStatus:value=>{bridgeStatus=value;},setDesktopWorkspace:value=>{desktopWorkspace=value;},setMonitors:value=>{monitorOptions=structuredClone(value);},
+    const result = {window,document,calls,stored:()=>stored,storedBrowsers:()=>storedBrowsers,replaceStored:value=>{stored=structuredClone(value);},replaceStoredBrowsers:value=>{storedBrowsers=structuredClone(value);},setWorkspaceReadGate:value=>{workspaceReadGate=value;},setBridgeStatus:value=>{bridgeStatus=value;},setDesktopWorkspace:value=>{desktopWorkspace=value;},setMonitors:value=>{monitorOptions=structuredClone(value);},
         async click(selector){document.querySelector(selector).click();await tick();},
         input(selector,value){const input=document.querySelector(selector);input.value=value;input.dispatchEvent(new window.Event("input",{bubbles:true}));},
         change(selector,checked){const input=document.querySelector(selector);input.checked=checked;input.dispatchEvent(new window.Event("change"));}
@@ -1620,6 +1620,52 @@ test("an extension update cannot be overwritten by an already open draft", async
     assert.equal(e.stored().profiles[0].name,"Updated by extension");
     await e.click('#discard-workspace'); await tick();
     assert.match(e.document.querySelector('#workspace-list').textContent,/Updated by extension/);
+});
+
+test("an extension edit request opens the selected workspace and protects another draft", async () => {
+    const e=await editor({profiles:[profile("a","Research"),profile("b","Planning")]});
+    const edit=id=>e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"edit-workspace",id}}));
+    edit("b"); await tick(); await tick();
+    assert.equal(e.document.querySelector("#workspace-name").value,"Planning");
+    e.input("#workspace-name","Planning draft");
+    edit("a"); await tick(); await tick();
+    assert.match(e.document.querySelector(".workspace-draft-switch").textContent,/Planning draft.*Research/);
+    await e.click(".workspace-draft-switch button");
+    assert.equal(e.document.querySelector("#workspace-name").value,"Planning draft");
+    assert.deepEqual(e.stored().profiles.map(item=>item.name),["Research","Planning"]);
+});
+
+test("an extension edit request waits until a busy workspace operation finishes", async () => {
+    const e=await editor({profiles:[profile("a","Research"),profile("b","Planning")]});
+    let release; e.setWorkspaceReadGate(new Promise(resolve=>{release=resolve;}));
+    const edit=id=>e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"edit-workspace",id}}));
+    edit("a"); await tick();
+    edit("b"); await tick();
+    assert.match(e.document.querySelector("#workspace-status").textContent,/after the current operation/);
+    release(); for(let i=0;i<6;i++) await tick();
+    assert.equal(e.document.querySelector("#workspace-name").value,"Planning");
+});
+
+test("an extension edit request opens the selected saved browser editor", async () => {
+    const saved=profile("browser","Reading");
+    saved.items=[{...item("Firefox"),browser:{kind:"firefox",profilePath:"",profileName:"",tabs:[{url:"https://example.test/",title:"Example"}],activeTab:1}}];
+    const e=await editor({savedBrowsers:[saved]});
+    e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"edit-saved-browser",id:"browser"}}));
+    for(let i=0;i<4;i++) await tick();
+    assert.equal(e.document.querySelector("#saved-browser-editor").hasAttribute("open"),true);
+    assert.equal(e.document.querySelector("#saved-browser-editor-name").value,"Reading");
+});
+
+test("deleting a workspace elsewhere preserves its open draft and blocks stale saves", async () => {
+    const e=await editor({profiles:[profile("a","Research"),profile("b","Planning")]});
+    await e.click('[data-workspace-id="a"] [data-action="edit"]');
+    e.input("#workspace-name","Unsaved draft");
+    e.replaceStored({version:1,profiles:[profile("b","Planning")]});
+    e.window.dispatchEvent(new e.window.CustomEvent("warp-workspaces-updated",{detail:"a"}));
+    assert.match(e.document.querySelector("#workspace-save-status").textContent,/deleted/);
+    await e.click("#save-workspace");
+    assert.equal(e.document.querySelector("#workspace-name").value,"Unsaved draft");
+    assert.deepEqual(e.stored().profiles.map(item=>item.id),["b"]);
 });
 
 test("a live update to another workspace does not block the current draft", async () => {

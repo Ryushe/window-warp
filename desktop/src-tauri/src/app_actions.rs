@@ -173,12 +173,26 @@ impl Drop for ControlGuard<'_> {
 // A browser button is an explicit UI action and must also work while global
 // shortcuts are paused. Keep any already-pending control request intact.
 pub fn show_workspaces(app: &AppHandle) -> Result<(), String> {
+    show_workspace_request(app, json!({"action":"open-workspaces"}))
+}
+
+pub fn edit_workspace_item(app: &AppHandle, id: &str, saved_browser: bool) -> Result<(), String> {
+    show_workspace_request(
+        app,
+        json!({
+            "action": if saved_browser { "edit-saved-browser" } else { "edit-workspace" },
+            "id": id,
+        }),
+    )
+}
+
+fn show_workspace_request(app: &AppHandle, request: serde_json::Value) -> Result<(), String> {
     let runtime = app.state::<crate::Runtime>();
     let mut pending = runtime.control_request.lock().map_err(|e| e.to_string())?;
     if pending.is_some() {
         return Err("Window Warp is handling another request. Try again.".into());
     }
-    *pending = Some(json!({"action":"open-workspaces"}));
+    *pending = Some(request);
     drop(pending);
     crate::show(app);
     app.emit("warp-control", ()).map_err(|e| e.to_string())?;

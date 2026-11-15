@@ -66,6 +66,18 @@ test("saved browsers expand to show tabs and remain expanded after a live refres
     assert.equal(e.document.querySelector(".saved-browser-preview").hidden,true);
 });
 
+test("an extension edit request opens the selected saved browser without replacing a draft",async()=>{
+    const e=await fixture();
+    const edit=()=>e.window.dispatchEvent(new e.window.CustomEvent("warp-edit-saved-browser",{detail:"saved"}));
+    edit(); await tick(); await tick();
+    assert.equal(e.document.querySelector("#saved-browser-editor").hasAttribute("open"),true);
+    assert.equal(e.document.querySelector("#saved-browser-editor-name").value,"Research tabs");
+    e.document.querySelector("#saved-browser-editor-name").value="Unsaved draft";
+    edit(); await tick();
+    assert.equal(e.document.querySelector("#saved-browser-editor-name").value,"Unsaved draft");
+    assert.match(e.document.querySelector("#saved-browser-editor-status").textContent,/Finish or cancel/);
+});
+
 test("saved browser sync uses its identified live window and reports the result",async()=>{
     const e=await fixture();
     await e.press('[data-action="sync"]');

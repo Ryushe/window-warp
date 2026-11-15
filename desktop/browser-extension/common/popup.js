@@ -5,7 +5,7 @@ const message = async (action, options = {}) => {
     catch { return {error:"The extension could not reach its background process."}; }
 };
 let workspaces = [], savedBrowsers = [], currentStatus = {}, activeTab = "saved", settingsOpen = false, listRendered = false;
-let chooserMode = "elsewhere", pendingChoice = null, pendingRemember = false, renaming = null, pendingLive = false, chooserBusy = false, syncBusy = false, statusSequence = 0, compatible = null, pendingOpenHere = null, guardPending = false, guardSessionChanged = false;
+let chooserMode = "elsewhere", pendingChoice = null, pendingRemember = false, pendingDelete = null, deleteBusy = false, pendingLive = false, chooserBusy = false, syncBusy = false, statusSequence = 0, compatible = null, pendingOpenHere = null, guardPending = false, guardSessionChanged = false;
 const queries = {saved:"", workspaces:""};
 let chooserTrigger = null;
 let chooserSource = Promise.resolve(undefined);
@@ -127,7 +127,7 @@ function switchesBusy(busy) {
     for (const selector of ["#connection", "#live", "#connect"]) $(selector).disabled = busy;
 }
 function showView(view) {
-    for (const [name, selector] of [["library","#library"],["save","#save-browser-form"],["chooser","#chooser"],["open-here","#open-here-review"],["rename","#rename-form"]]) $(selector).hidden = name !== view;
+    for (const [name, selector] of [["library","#library"],["save","#save-browser-form"],["chooser","#chooser"],["open-here","#open-here-review"],["delete","#delete-review"]]) $(selector).hidden = name !== view;
 }
 function actionFocusTarget(trigger) {
     if (!trigger) return $("#destination");
@@ -149,6 +149,16 @@ function button(label, action, className = "") {
     const node = document.createElement("button"); node.type = "button"; node.textContent = label;
     if (className) node.className = className;
     node.addEventListener("click", action); return node;
+}
+function itemIcon(label, kind, action) {
+    const node = button("", action, `row-icon${kind === "delete" ? " danger-icon" : ""}`);
+    node.setAttribute("aria-label", label); node.title = label;
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    for (const [name, value] of [["viewBox","0 0 24 24"],["fill","none"],["stroke","currentColor"],["stroke-width","1.8"],["stroke-linecap","round"],["stroke-linejoin","round"],["aria-hidden","true"]]) svg.setAttribute(name, value);
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", kind === "delete" ? "M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5" : "M4 20h4L19 9l-4-4L4 16v4Zm9-13 4 4");
+    svg.append(path); node.append(svg);
+    return node;
 }
 function tabList(tabs) {
     const list = document.createElement("ul"); list.className = "tab-list";
@@ -235,10 +245,11 @@ function renderList() {
         const name = button(item.name, () => expandItem(name, contents, kind, item), "library-expand");
         name.dataset.action = "expand";
         name.setAttribute("aria-expanded", "false"); heading.append(name);
-        if (activeTab === "saved") {
-            const edit = button("✎", () => openRename(item), "rename-button"); edit.dataset.action = "rename"; edit.setAttribute("aria-label", `Rename ${item.name}`); heading.append(edit);
-            heading.addEventListener("dblclick", event => { if (!event.target.closest("button")) openRename(item); });
-        }
+        const edit = itemIcon(`Edit ${item.name} in Window Warp`, "edit", event => editInWarp(kind, item, event.currentTarget));
+        edit.dataset.action = "edit";
+        const remove = itemIcon(`Delete ${item.name}`, "delete", event => openDelete(kind, item, event.currentTarget));
+        remove.dataset.action = "delete";
+        heading.append(edit, remove);
         const count = document.createElement("span"); count.className = "row-count";
         const amount = activeTab === "saved" ? item.tabCount : item.windowCount;
         count.textContent = Number.isInteger(amount) ? `${amount} ${activeTab === "saved" ? "tab" : "window"}${amount === 1 ? "" : "s"}` : "";
@@ -423,8 +434,26 @@ async function runOpenInCurrent(item, windowId) {
         report(`Opened ${opened} tab${opened === 1 ? "" : "s"} beside your current tabs.${destination}${result.warning ? ` ${result.warning}` : ""}`, {error:!!failed || !!result.warning});
     } catch { report("Could not open the saved tabs in this browser window.", {error:true}); }
 }
-function openRename(item) {
-    renaming = item; showView("rename"); $("#rename-name").value = item.name; feedback($("#rename-feedback"), ""); $("#rename-name").focus(); $("#rename-name").select?.();
+async function editInWarp(kind, item, trigger) {
+    const wasFocused = document.activeElement === trigger;
+    trigger.disabled = true;
+    try {
+        const result = await message(kind === "saved" ? "edit-saved-browser" : "edit-workspace", kind === "saved" ? {savedBrowserId:item.id} : {workspaceId:item.id});
+        const error = result?.error === "Unsupported browser action." ? "Update Window Warp to edit this item." : result?.error;
+        setStatus(error || `Opening ${item.name} in Window Warp…`, {error:!!error, key:`edit:${kind}:${item.id}`});
+    } finally { trigger.disabled = false; restoreActionFocus(trigger, wasFocused); }
+}
+function openDelete(kind, item, trigger) {
+    pendingDelete = {kind, item, trigger};
+    $("#delete-title").textContent = kind === "saved" ? "Delete saved browser?" : "Delete workspace?";
+    $("#delete-description").textContent = kind === "saved"
+        ? `Delete “${item.name}” and its saved tabs? Open windows and workspaces will stay as they are.`
+        : `Delete “${item.name}” and its saved contents? Open windows will stay open.`;
+    feedback($("#delete-feedback"), ""); showView("delete"); $("#delete-cancel").focus();
+}
+function cancelDelete() {
+    if (deleteBusy || !pendingDelete) return;
+    const trigger = pendingDelete.trigger; pendingDelete = null; showView("library"); actionFocusTarget(trigger).focus();
 }
 async function prepareSave() {
     try {
@@ -646,13 +675,25 @@ $("#open-here-confirm").addEventListener("click", async () => {
     try { showView("library"); await runOpenInCurrent(item, windowId); }
     finally { $("#open-here-confirm").disabled = false; $("#open-here-cancel").disabled = false; restoreActionFocus(trigger, wasFocused); }
 });
-$("#rename-cancel").addEventListener("click", () => { showView("library"); renaming = null; });
-$("#rename-form").addEventListener("submit", async event => {
-    event.preventDefault(); const name = $("#rename-name").value.trim();
-    if (!name) { feedback($("#rename-feedback"), "Give this saved browser a name.", {error:true}); return; }
-    const result = await message("rename-saved-browser", {savedBrowserId:renaming.id, name, expectedRevision:renaming.revision || ""});
-    if (result?.error) { feedback($("#rename-feedback"), result.error, {error:true}); return; }
-    showView("library"); renaming = null; await showStatus(); setStatus(`Renamed saved browser to ${name}.`);
+$("#delete-cancel").addEventListener("click", cancelDelete);
+document.addEventListener("keydown", event => { if (event.key === "Escape" && pendingDelete && !deleteBusy) { event.preventDefault(); cancelDelete(); } });
+$("#delete-confirm").addEventListener("click", async () => {
+    if (!pendingDelete || deleteBusy) return;
+    const {kind, item} = pendingDelete;
+    if (!item.revision) { feedback($("#delete-feedback"), "Update Window Warp and reopen the extension before deleting.", {error:true}); return; }
+    deleteBusy = true; $("#delete-confirm").disabled = true; $("#delete-cancel").disabled = true;
+    feedback($("#delete-feedback"), "Deleting…");
+    try {
+        const options = kind === "saved" ? {savedBrowserId:item.id} : {workspaceId:item.id};
+        const result = await message(kind === "saved" ? "delete-saved-browser" : "delete-workspace", {...options, expectedRevision:item.revision});
+        if (result?.error || !result?.deleted) {
+            feedback($("#delete-feedback"), result?.error === "Unsupported browser action." ? "Update Window Warp before deleting." : result?.error || "Could not confirm deletion. Try again.", {error:true});
+            await showStatus();
+            return;
+        }
+        pendingDelete = null; showView("library"); await showStatus(); $("#list-search").focus();
+        setStatus(`Deleted ${item.name}.${result.warning ? ` ${result.warning}` : ""}`, {error:!!result.warning, key:`delete:${kind}:${item.id}`});
+    } finally { deleteBusy = false; $("#delete-confirm").disabled = false; $("#delete-cancel").disabled = false; }
 });
 $("#create-workspace").addEventListener("click", async () => { const result = await message("create-workspace"); setStatus(result?.error || "Continue creating the workspace in Window Warp.", {error:!!result?.error, key:"create-workspace"}); });
 $("#open-workspaces").addEventListener("click", async () => { const result = await message("open-workspaces"); setStatus(result?.error || "Opening Workspaces in Window Warp…", {error:!!result?.error, key:"open-workspaces"}); });
