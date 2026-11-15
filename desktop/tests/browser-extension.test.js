@@ -974,9 +974,11 @@ async function libraryPopup(overrides = {}) {
             return {saved:true,updated:1,linked:true};
         }}
     };
-    vm.runInNewContext(source,{window,document,chrome:api,setTimeout:fn=>{fn();return 1;},Date});
+    const timers=new Map(); let nextTimer=0;
+    const setTimer=(fn,delay)=>{const id=++nextTimer; if(delay===500) fn(); else timers.set(id,fn); return id;};
+    vm.runInNewContext(source,{window,document,chrome:api,setTimeout:setTimer,clearTimeout:id=>timers.delete(id),Date});
     await tick(); await tick();
-    return {window,document,api,data,status,calls,get reads(){return reads;}};
+    return {window,document,api,data,status,calls,timers,get reads(){return reads;}};
 }
 
 test("the extension lists and searches saved browsers and workspaces without capturing tabs", async () => {
@@ -1004,6 +1006,187 @@ test("Open here refreshes the current destination and keeps row actions together
     assert.match(document.querySelector("#destination").textContent,/Research/);
     assert.match(document.querySelector("#status").textContent,/Current sync destination: Research/);
 });
+
+test("action feedback disappears without moving the list, but errors wait to be dismissed", async () => {
+    const e=await libraryPopup({"open-saved-in-current":()=>({opened:2,failed:0,linked:true,destination:"Research"}),
+        "open-workspaces":()=>({error:"Window Warp could not open Workspaces."})}), {document}=e;
+    const toast=document.querySelector("#status-toast"), status=document.querySelector("#status");
+    assert.equal(toast.classList.contains("quiet"),true);
+    document.querySelectorAll("#saved-browser-list .row-actions button")[1].click();
+    for(let i=0;i<5;i++) await tick();
+    assert.equal(toast.hidden,false);
+    assert.match(status.textContent,/Opened 2 tabs/);
+    const staleTimer=[...e.timers.values()][0];
+    assert.equal(typeof staleTimer,"function");
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector("#open-workspaces").click(); await tick();
+    assert.equal(toast.classList.contains("error"),true);
+    assert.match(status.textContent,/could not open/);
+    assert.equal(e.timers.size,0);
+    staleTimer();
+    e.api.runtime.onMessage.listeners[0]({event:"warp-live-updated"}); await tick(); await tick();
+    assert.equal(toast.hidden,false,"an old timeout or background refresh must not hide an error");
+    assert.match(status.textContent,/could not open/);
+    document.querySelector("#dismiss-status").click();
+    assert.ok(toast.hidden || toast.classList.contains("quiet"));
+});
+
+test("success feedback waits for hover and then closes", async () => {
+    const e=await libraryPopup(), {document,window}=e;
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector("#create-workspace").click(); await tick();
+    const toast=document.querySelector("#status-toast");
+    assert.equal(toast.hidden,false);
+    toast.dispatchEvent(new window.Event("mouseenter"));
+    let callback=[...e.timers.values()][0]; e.timers.clear(); callback();
+    assert.equal(toast.hidden,false);
+    toast.dispatchEvent(new window.Event("mouseleave"));
+    callback=[...e.timers.values()][0]; e.timers.clear(); callback();
+    assert.ok(toast.hidden || toast.classList.contains("quiet"));
+});
+
+test("a resolved background error no longer appears after a healthy status refresh", async () => {
+    let storageError="Saved data is temporarily unavailable.";
+    const e=await libraryPopup({status:(_request,status)=>({...status,storageError})}), {document}=e;
+    const toast=document.querySelector("#status-toast");
+    assert.equal(toast.classList.contains("error"),true);
+    assert.match(document.querySelector("#status").textContent,/temporarily unavailable/);
+    storageError="";
+    e.api.runtime.onMessage.listeners[0]({event:"warp-live-updated"}); await tick(); await tick();
+    assert.equal(toast.classList.contains("quiet"),true);
+    assert.equal(toast.classList.contains("error"),false);
+    assert.equal(document.querySelector("#status").textContent,"Connected");
+});
+
+test("a background problem waits until the action error has been dismissed", async () => {
+    let storageError="";
+    const e=await libraryPopup({status:(_request,status)=>({...status,storageError}),
+        "open-workspaces":()=>({error:"Could not open Workspaces."})}), {document}=e;
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector("#open-workspaces").click(); await tick();
+    storageError="Saved data is unavailable.";
+    e.api.runtime.onMessage.listeners[0]({event:"warp-live-updated"}); await tick(); await tick();
+    assert.match(document.querySelector("#status").textContent,/Could not open Workspaces/);
+    document.querySelector("#dismiss-status").click();
+    assert.match(document.querySelector("#status").textContent,/Saved data is unavailable/);
+    assert.equal(document.querySelector("#status-toast").classList.contains("error"),true);
+});
+
+test("an update notice waits for an opening action and its result", async () => {
+    let updatePending=false, finish;
+    const e=await libraryPopup({status:(_request,status)=>({...status,updatePending}),
+        "open-workspace":()=>new Promise(resolve=>{finish=resolve;})}), {document}=e;
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector("#workspace-list .row-actions button").click(); await tick();
+    updatePending=true;
+    e.api.runtime.onMessage.listeners[0]({event:"warp-live-updated"}); await tick(); await tick();
+    assert.match(document.querySelector("#status").textContent,/Opening Focus/);
+    finish({operationId:"operation"}); for(let i=0;i<6;i++) await tick();
+    assert.match(document.querySelector("#status").textContent,/Opened Focus/);
+    const timeout=[...e.timers.values()][0]; e.timers.clear(); timeout();
+    assert.match(document.querySelector("#status").textContent,/Update ready/);
+});
+
+test("a later action error remains visible when an older opening completes", async () => {
+    let finish;
+    const e=await libraryPopup({"open-workspace":()=>new Promise(resolve=>{finish=resolve;}),
+        "open-workspaces":()=>({error:"Could not open Workspaces."})}), {document}=e;
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector("#workspace-list .row-actions button").click(); await tick();
+    document.querySelector("#open-workspaces").click(); await tick();
+    finish({operationId:"operation"}); for(let i=0;i<6;i++) await tick();
+    assert.match(document.querySelector("#status").textContent,/Could not open Workspaces/);
+    document.querySelector("#dismiss-status").click();
+    assert.match(document.querySelector("#status").textContent,/Opened Focus/);
+});
+
+test("new action errors appear immediately while an earlier error remains available", async () => {
+    const e=await libraryPopup({"create-workspace":()=>({error:"First failure."}),
+        "open-workspaces":()=>({error:"Second failure."})}), {document}=e;
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector("#create-workspace").click(); await tick();
+    document.querySelector("#open-workspaces").click(); await tick();
+    assert.match(document.querySelector("#status").textContent,/Second failure/);
+    assert.match(document.querySelector("#dismiss-status").textContent,/1 more/);
+    document.querySelector("#dismiss-status").click();
+    assert.match(document.querySelector("#status").textContent,/First failure/);
+});
+
+test("a successful retry replaces the error from the same action", async () => {
+    let attempts=0;
+    const e=await libraryPopup({"open-workspaces":()=>++attempts === 1 ? {error:"Could not open Workspaces."} : {}}), {document}=e;
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector("#open-workspaces").click(); await tick();
+    assert.match(document.querySelector("#status").textContent,/Could not open/);
+    document.querySelector("#open-workspaces").click(); await tick();
+    assert.match(document.querySelector("#status").textContent,/Opening Workspaces/);
+    assert.equal(document.querySelector("#status-toast").classList.contains("error"),false);
+});
+
+test("connecting after an empty code clears the old pairing error", async () => {
+    const e=await libraryPopup(), {document,window}=e, connection=document.querySelector("#connection");
+    connection.checked=false; connection.dispatchEvent(new window.Event("change")); await tick();
+    document.querySelector("#pairing").value="";
+    connection.checked=true; connection.dispatchEvent(new window.Event("change")); await tick();
+    assert.match(document.querySelector("#status").textContent,/Enter the pairing code/);
+    document.querySelector("#pairing").value="1234:token";
+    document.querySelector("#connect").click(); for(let i=0;i<5;i++) await tick();
+    assert.equal(connection.checked,true);
+    assert.match(document.querySelector("#status").textContent,/Connected/);
+    assert.equal(document.querySelector("#status-toast").classList.contains("error"),false);
+});
+
+test("a failed connection check does not leave a queued connecting message", async () => {
+    let unreachable=false;
+    const e=await libraryPopup({status:(_request,status)=>unreachable ? {error:"Cannot reach Window Warp."} : status}), {document,window}=e;
+    const connection=document.querySelector("#connection");
+    connection.checked=false; connection.dispatchEvent(new window.Event("change")); await tick();
+    unreachable=true; document.querySelector("#pairing").value="1234:token";
+    connection.checked=true; connection.dispatchEvent(new window.Event("change")); for(let i=0;i<5;i++) await tick();
+    assert.match(document.querySelector("#status").textContent,/Cannot reach/);
+    document.querySelector("#dismiss-status").click();
+    assert.doesNotMatch(document.querySelector("#status").textContent,/Connecting/);
+});
+
+test("a successful live-update retry replaces its prior failure", async () => {
+    let attempts=0;
+    const e=await libraryPopup({"set-live":(request,status)=>{
+        if (++attempts === 1) return {error:"Live update failed."};
+        status.live=request.options.live; return {};
+    }}), {document,window}=e, live=document.querySelector("#live");
+    live.checked=true; live.dispatchEvent(new window.Event("change")); for(let i=0;i<3;i++) await tick();
+    assert.match(document.querySelector("#status").textContent,/Live update failed/);
+    live.checked=true; live.dispatchEvent(new window.Event("change")); for(let i=0;i<5;i++) await tick();
+    assert.match(document.querySelector("#status").textContent,/Live updates on/);
+    assert.equal(document.querySelector("#status-toast").classList.contains("error"),false);
+});
+
+test("a background error preserves the action result it interrupts", async () => {
+    let storageError="";
+    const e=await libraryPopup({status:(_request,status)=>({...status,storageError})}), {document}=e;
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector("#create-workspace").click(); await tick();
+    storageError="Saved data is unavailable.";
+    e.api.runtime.onMessage.listeners[0]({event:"warp-live-updated"}); await tick(); await tick();
+    assert.match(document.querySelector("#status").textContent,/Saved data is unavailable/);
+    document.querySelector("#dismiss-status").click();
+    assert.match(document.querySelector("#status").textContent,/Continue creating the workspace/);
+});
+
+test("distinct action results remain available behind an unrelated error", async () => {
+    const e=await libraryPopup({"open-workspaces":()=>({error:"Could not open Workspaces."}),
+        "open-saved-in-current":()=>({opened:2,linked:true,destination:"Research"})}), {document}=e;
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector("#open-workspaces").click(); await tick();
+    document.querySelector("#create-workspace").click(); await tick();
+    document.querySelector("#saved-tab").click();
+    document.querySelectorAll("#saved-browser-list .row-actions button")[1].click(); for(let i=0;i<5;i++) await tick();
+    assert.match(document.querySelector("#status").textContent,/Could not open/);
+    document.querySelector("#dismiss-status").click();
+    assert.match(document.querySelector("#status").textContent,/Continue creating/);
+    document.querySelector("#dismiss-status").click();
+    assert.match(document.querySelector("#status").textContent,/Opened 2 tabs/);
+});
 test("Open here reviews live replacement and keeps the original browser window", async () => {
     const e=await libraryPopup({"open-saved-in-current":()=>({opened:1,failed:0,linked:true,destination:"Research"})}), {document}=e;
     e.data.liveSharing=true; e.status.live=true;
@@ -1026,6 +1209,15 @@ test("saved tabs and workspace windows expand only when requested", async () => 
     assert.equal(e.calls.some(call=>call.action==="get-saved-tabs"),false);
     saved.click(); await tick();
     assert.equal(saved.getAttribute("aria-expanded"),"true");
+    assert.match(document.querySelector("#saved-browser-list .row-contents").textContent,/Example/);
+    e.api.runtime.onMessage.listeners[0]({event:"warp-live-updated"}); await tick(); await tick();
+    assert.equal(document.querySelector("#saved-browser-list .library-expand"),saved);
+    assert.equal(saved.getAttribute("aria-expanded"),"true");
+    e.status.savedBrowsers=e.status.savedBrowsers.map(item=>item.id === "research" ? {...item,tabCount:5,itemRevision:"new-item-r"} : item);
+    e.api.runtime.onMessage.listeners[0]({event:"warp-live-updated"}); await tick(); await tick(); await tick();
+    const refreshed=document.querySelector("#saved-browser-list .library-expand");
+    assert.notEqual(refreshed,saved);
+    assert.equal(refreshed.getAttribute("aria-expanded"),"true");
     assert.match(document.querySelector("#saved-browser-list .row-contents").textContent,/Example/);
     assert.equal(e.reads,0);
     document.querySelector("#workspaces-tab").click();

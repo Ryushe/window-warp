@@ -3,8 +3,8 @@
 - **Status:** 0.1.9 candidate checkpoint; native KDE, package, physical-key and release gates remain open.
 - **Base:** `v0.1.8` (`555b9f7`); prior follow-up checkpoint `adf1578`.
 - **Working ref:** `codex/window-warp-018-followup` in the attached worktree.
-- **Implementation checkpoint:** `c7a95bd`; subsequent Firefox listing and
-  release-gate corrections are in the current worktree/next checkpoint.
+- **Implementation checkpoint:** `796a2c0`; the popup layout and feedback
+  follow-up is in the current worktree/next checkpoint.
 - **Intended integration target:** `refs/heads/main`. The target was fetched at
   `555b9f7`; fetch and reconcile again before integration. The original checkout
   contains unrelated changes and has not been altered.
@@ -46,13 +46,18 @@ ABI and distribution-specific package requirements visible.
   workspace uses the saved copy rather than silently refreshing it first.
 - An independent review checked the ownership, conflicting writers, recovery,
   and consent paths; identified races were corrected and covered by focused
-  tests. An isolated real Firefox toolbar popup on Nebula reproduced both a
-  400-pixel layout overflowing a constrained panel and an intermittent 16-pixel
-  bootstrap. The current layout measured 280 pixels wide with no horizontal
-  overflow and Connection, Live updates, and Settings on one row. The layout
-  fixture used a stub background; it is not an end-to-end bridge test. Two final
-  isolated Firefox runs passed the width, overflow and single-row toolbar checks.
-- On Windows, the complete JavaScript suite passed 434 tests and `npm run check`
+  tests. A separate review checked popup feedback, focus, retries and expansion.
+  An isolated Firefox toolbar popup on Nebula measured 360 pixels wide with no
+  horizontal overflow; its three saved-browser actions and workspace footer each
+  fit on one row. The fixture checked notification timing, error dismissal,
+  keyboard focus, and that a changed expanded row stays expanded. A second popup
+  opening picked up updated HTML, CSS and JavaScript when the asset URL changed;
+  Firefox otherwise cached the stylesheet. The fixture used a stub background,
+  not the end-to-end bridge. Firefox can start with a provisional
+  300-pixel viewport, so a viewport-based minimum trapped the popup there; the
+  desktop layout uses a 360-pixel minimum. A desktop host that forcibly limits
+  the actual popup below that minimum may still clip and needs further testing.
+- On Windows, the complete JavaScript suite passed 447 tests and `npm run check`
   passed. The full native suite passed 219 tests with nine opt-in tests ignored;
   all 73 subsequently changed bridge tests passed separately. A prior full run
   had one owned-window test fail with Windows OS error 8; it passed on rerun.
@@ -62,12 +67,17 @@ ABI and distribution-specific package requirements visible.
   browser window and conservatively clears potentially affected bindings; those
   windows require a fresh destination choice. These are release limitations,
   not evidence that native restores automatically retain all window bindings.
-- The existing Windows preview and temporary Firefox window remain on the older
-  build. The updated source is not automatically hot-reloaded into either, and
-  no updated extension was submitted or released. An unbundled debug build was
-  made at `preview-019/window-warp-sync-review.exe`; a separate prepared Firefox
-  source at `preview-019/firefox-sync-final/extension` passed `web-ext lint`
-  with zero errors, notices, or warnings. Neither is installed or running.
+- A 0.1.9 Windows preview and a separate temporary Firefox profile are running.
+  Only the popup source in `preview-019/firefox-sync-final/extension` was updated
+  for the latest UI review; the desktop executable still embeds its earlier
+  extension source and must be rebuilt before release. Nothing was submitted or
+  published. A staged Firefox extension passed `web-ext lint` with zero errors,
+  notices, or warnings.
+- A completed native opener operation can be replaced by a second operation for
+  the same extension client before the first 500 ms status poll reads it. The
+  first opener may then report that its operation is unavailable despite having
+  opened. Preserve results by operation ID, or otherwise close that race, before
+  treating the candidate as release-ready.
 
 - `npm run check` and 402 JavaScript tests passed; the Firefox extension linted
   with zero errors, notices or warnings. Its unsigned ZIP is in the task
