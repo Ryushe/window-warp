@@ -38,9 +38,8 @@ own version in `desktop/browser-extension/firefox-manifest.json`. The Firefox
 distribution is MIT-licensed; its license notice is
 `desktop/browser-extension/FIREFOX-LICENSE`.
 
-Create a Mozilla Add-ons developer account and accept its agreements before
-uploading the ZIP through the developer dashboard. The first listing uses the
-MIT license, the Tabs category, and the approved `Privacy Policy.txt`.
+The [Window Warp Firefox add-on](https://addons.mozilla.org/en-US/firefox/addon/window-warp/)
+is published. Upload updates through its Mozilla Add-ons developer dashboard.
 
 For a stable GitHub release, `.github/workflows/firefox-addon.yml` checks out
 the release commit, runs the JavaScript checks and tests, assembles the Firefox
@@ -50,12 +49,24 @@ No Mozilla API credentials are required to build the ZIP or submit it manually.
 When extension files change, increase the version in **both** browser manifests
 so prepared development copies can update.
 
-Once Mozilla has assigned the public add-on URL, set
-`WINDOW_WARP_FIREFOX_ADDON_URL` to that exact URL when building the desktop app.
-The regular Settings screen then opens the listing and offers a pairing code.
-Without a listing URL, it keeps the temporary Firefox setup available instead.
-Quit any running copy before launching with `--developer-extensions` to expose
-the Firefox and Chromium development-install controls.
+The desktop app uses the published listing by default and offers a pairing code
+in Settings. `WINDOW_WARP_FIREFOX_ADDON_URL` can override the listing URL at
+build time. Quit any running copy before launching with `--developer-extensions`
+to expose the Firefox and Chromium development-install controls.
+
+The 0.1.9 desktop bridge requires the 0.1.9 Firefox extension. Before publishing
+the desktop update, submit the extension update and verify Mozilla has made it
+public. Version 0.1.8 and 0.1.9 cannot connect across the desktop/extension
+boundary in either direction, so coordinate the rollout and communicate that
+browser sync is unavailable while a user has mixed versions. To prepare the ZIP
+before a stable GitHub release, run the following from `desktop`, replacing the
+example path with a new directory that does not exist yet:
+
+```sh
+node scripts/firefox-release.mjs prepare /path/to/new/firefox-release
+npx --no-install web-ext lint --source-dir /path/to/new/firefox-release/extension --no-config-discovery
+npx --no-install web-ext build --source-dir /path/to/new/firefox-release/extension --artifacts-dir /path/to/new/firefox-release/artifacts --no-config-discovery
+```
 
 ## Windows MSIX
 
@@ -99,8 +110,8 @@ One-time account setup:
    `AZURE_AD_APPLICATION_SECRET`, and `SELLER_ID` to the corresponding tenant,
    application, secret value, and Partner Center seller IDs. Never put their
    values in the repository or chat. The client secret is shown only once.
-3. When the Firefox listing URL is known, set the repository Actions variable
-   `WINDOW_WARP_FIREFOX_ADDON_URL` to that URL for Store builds.
+3. Optionally set the repository Actions variable `WINDOW_WARP_FIREFOX_ADDON_URL`
+   to override the published Firefox listing URL for Store builds.
 4. After the workflow is integrated into the default branch, run **Publish
    Microsoft Store update** manually from the Actions tab. This manual run only
    verifies access and app identity; it does not create or change a submission.

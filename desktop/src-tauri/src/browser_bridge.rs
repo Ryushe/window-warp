@@ -38,9 +38,15 @@ const PROOF_TEXT: &[u8] = b"window-warp-bridge-proof-v1";
 const SNAPSHOT_LIFETIME: Duration = Duration::from_secs(120);
 const IDLE_EXTENSION_WAIT: Duration = Duration::from_secs(70);
 
-// Set this at build time once Mozilla has assigned the public listing URL.
-// Until then, the settings screen keeps the temporary Firefox setup available.
-const FIREFOX_ADDON_URL: Option<&str> = option_env!("WINDOW_WARP_FIREFOX_ADDON_URL");
+const DEFAULT_FIREFOX_ADDON_URL: &str =
+    "https://addons.mozilla.org/en-US/firefox/addon/window-warp/";
+
+fn firefox_addon_url(configured: Option<&str>) -> &str {
+    configured
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(DEFAULT_FIREFOX_ADDON_URL)
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,13 +59,13 @@ pub struct ExtensionSetupOptions {
 pub fn extension_setup_options() -> ExtensionSetupOptions {
     ExtensionSetupOptions {
         developer: std::env::args_os().any(|arg| arg == "--developer-extensions"),
-        firefox_store_available: FIREFOX_ADDON_URL.is_some(),
+        firefox_store_available: true,
     }
 }
 
 #[tauri::command]
 pub fn open_firefox_addon() -> Result<(), String> {
-    let url = FIREFOX_ADDON_URL.ok_or("The Firefox add-on listing is not available yet.")?;
+    let url = firefox_addon_url(option_env!("WINDOW_WARP_FIREFOX_ADDON_URL"));
     open_addon_url(url).map_err(|error| {
         eprintln!("Could not open Firefox Add-ons: {error}");
         "Could not open Firefox Add-ons. Please try again.".to_string()
@@ -4586,6 +4592,17 @@ mod tests {
         geometry::Rect,
         workspaces::{LaunchSpec, WindowInfo},
     };
+
+    #[test]
+    fn firefox_addon_url_defaults_to_the_published_listing() {
+        assert_eq!(firefox_addon_url(None), DEFAULT_FIREFOX_ADDON_URL);
+        assert_eq!(firefox_addon_url(Some("  ")), DEFAULT_FIREFOX_ADDON_URL);
+        assert!(extension_setup_options().firefox_store_available);
+        assert_eq!(
+            firefox_addon_url(Some(" https://example.com/addon/ ")),
+            "https://example.com/addon/"
+        );
+    }
 
     #[test]
     fn fixed_bridge_port_rotates_legacy_pairings_and_keeps_current_ones() {

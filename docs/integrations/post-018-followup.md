@@ -3,6 +3,8 @@
 - **Status:** 0.1.9 candidate checkpoint; native KDE, package, physical-key and release gates remain open.
 - **Base:** `v0.1.8` (`555b9f7`); prior follow-up checkpoint `adf1578`.
 - **Working ref:** `codex/window-warp-018-followup` in the attached worktree.
+- **Implementation checkpoint:** `c7a95bd`; subsequent Firefox listing and
+  release-gate corrections are in the current worktree/next checkpoint.
 - **Intended integration target:** `refs/heads/main`. The target was fetched at
   `555b9f7`; fetch and reconcile again before integration. The original checkout
   contains unrelated changes and has not been altered.
@@ -16,6 +18,8 @@ localhost host permissions. Its versioned connection authenticates the desktop,
 then encrypts requests and responses with AES-GCM and a one-use, expiring
 challenge. Legacy plaintext is rejected and old pairing secrets rotate once.
 Older prepared development extensions require a manual reload, then a new code.
+The desktop defaults to the published Firefox Add-ons listing even when no
+build-time URL override is set; development-install controls remain opt-in.
 
 The workspace shortcut opens a searchable popup on tap and an ordered radial of
 up to eight user-selected favorites on hold. The same safe workspace-open flow
@@ -49,12 +53,23 @@ ABI and distribution-specific package requirements visible.
   and `native-019/WARP-NATIVE-62d56aee-25a2-4154-8b42-b985db7f574f/result.json`.
   These runs preceded the final bounded socket-read change; its dedicated
   loopback regressions passed in the full Rust suite.
+- Mozilla's public add-on API reported the existing listing at version 0.1.8;
+  the new bridge requires the unpublished 0.1.9 extension. The user is testing
+  a local 0.1.9 desktop preview and a separate temporary Firefox profile. The
+  preview was built before the default-listing correction and explicitly enables
+  developer controls; it uses copies of the installed app's data.
+- For the listing correction, `node --test tests/browser-bridge.test.js` passed
+  seven tests and the focused Rust `firefox_addon_url_defaults_to_the_published_listing`
+  test passed. The listing is the default without an environment variable; an
+  explicit nonblank build override remains supported.
 - On Nebula, a pre-final source snapshot passed 174 Linux Rust tests and the
   private KDE workspace gestures with `LIBGL_ALWAYS_SOFTWARE=true`. The nested
   compositor otherwise rejected a dmabuf on the second popup mapping; that is a
   test-environment graphics limitation, not proof of the user's physical setup.
-  The final off-center two-output probe and encrypted Firefox fixture are being
-  rerun against the updated source.
+  The pre-final off-center two-output probe passed as well; rerun the focused
+  gestures against the final source, including the late-release guard. The full
+  encrypted Firefox KDE fixture could not run alongside the user's existing
+  Window Warp instance without an isolated network namespace.
 - Independent review covered launcher focus/selection races, Windows gesture
   ordering, KDE placement, and bridge authentication. The findings were fixed
   or are recorded below. No stable release, store submission, or installation
@@ -79,6 +94,11 @@ and hashes do not validate or identify a 0.1.9 package; build fresh artifacts.
 3. Build the unsigned Windows MSIX and test installation, upgrade, WebView2,
    startup and supported Windows versions in appropriate disposable systems.
    Verify Partner Center identity and account checks before any Store submission.
-4. Review the exact integration diff and reconcile `main`. Stable GitHub release
+4. Before a desktop release, submit the prepared 0.1.9 Firefox ZIP and verify
+   Mozilla has made it public. Do not submit or publish it before the user's
+   release decision; the publicly available 0.1.8 extension is incompatible with
+   the new secure bridge. The 0.1.9 extension also cannot connect to the old
+   desktop, so coordinate the rollout and disclose the mixed-version gap.
+5. Review the exact integration diff and reconcile `main`. Stable GitHub release
    creation can trigger a Store submission; do not tag or publish until the
    release process and its required approvals and checks are complete.
