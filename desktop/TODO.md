@@ -7,10 +7,10 @@
   a Windows explicit profile path or an owned lock proves a different directory, but an
   unavailable identity remains eligible; Chromium and terminal changes are
   not covered by that check. Do not assume unrelated windows can never move.
-- Browser-extension snapshots with missing profile identity can still be
-  matched from window titles and geometry. Test identical windows in multiple
-  profiles, including an unconfigured extension, and preserve saved URLs when
-  the source cannot be established.
+- Desktop capture and refresh paths can still infer a Chromium-family native
+  window from titles and geometry. Prove the source executable and profile
+  before using those matches to save or restore launch metadata, including
+  Chrome and Edge windows whose titles change during capture.
 - Validate the Store MSIX on clean Windows 10 and 11, including WebView2
   availability, actual sign-in startup, and upgrade. The existing Run entry
   uses the executable path, which may change between MSIX versions.
@@ -29,6 +29,15 @@
 - Give repeated copies of the same saved browser distinct stable workspace
   identities so live sync can identify each one without guessing. Until then,
   use the workspace's sync button to choose the intended window for a one-time update.
+- Browser windows opened by the extension are linked by browser session and
+  window ID. Windows opened by a native workspace restore must be linked in the
+  extension before live sync; a restore that may reuse a browser clears same-kind
+  bindings conservatively. Find a safe way to retain unaffected bindings and
+  link native restores without relying on recyclable native IDs or geometry.
+- Saving Firefox tabs from the extension requires the user to select its
+  Firefox profile in Settings, and the desktop must verify an owned profile path.
+  Find a reliable way to identify that profile automatically, including Snap,
+  Flatpak and multiple installations with identical profile names.
 - Explore optional shared sync between a saved browser tab set and its copy in
   a workspace, so tab changes can update both. Decide how the two are linked,
   how conflicting edits are resolved, and how live updates and unlinking work
@@ -36,16 +45,10 @@
 
 ## Workspace launcher and sync shortcuts
 
-- Add a dedicated workspace opener popup with keyboard navigation. Explore a
-  configurable hold-to-open radial of favorite workspaces, with the full list
-  available when there are more entries than fit. Reuse the single Windows
-  hook and the existing KDE physical-key path; test tap, hold, cancel, pause,
-  recording, and conflicting shortcuts on both platforms.
-- The separately assignable workspace capture and saved-browser sync shortcuts
-  open reviewed actions; existing configurations can add the new browser
-  action in Shortcuts. Explore an optional single-press/double-press binding
-  only if it keeps both actions predictable and accessible. Verify physical
-  Win-key behavior on Windows and mixed scaling on KDE.
+- The 0.1.9 candidate includes the workspace popup, configurable favorites
+  radial, and separate and combined sync shortcuts. Verify physical Win-key
+  behavior on Windows and mixed scaling and activities on KDE before release.
+  Existing configurations can add the new sync actions in Shortcuts.
 
 ## KDE quick popup size
 

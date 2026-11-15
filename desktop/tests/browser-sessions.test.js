@@ -13,18 +13,19 @@ const defaultWorkspace={id:"work",name:"Work",items:[item("Work Firefox","firefo
 
 async function fixture(workspaces=[defaultWorkspace], options={}) {
     const {window,document}=parseHTML(html), calls=[];
+    let savedReads=0;
     let saved={version:1,profiles:[{id:"saved",name:"Research tabs",platform:"windows",items:[item("Research Chrome","chromium","https://new.test/")]}]};
     window.WarpErrorTimer={set(element,text,{error}){element.textContent=text;element.hidden=!text;element.classList.toggle("error",error);}};
     window.__TAURI__={core:{async invoke(command,args){
         calls.push({command,args});
-        if(command==="get_saved_browsers") return structuredClone(saved);
+        if(command==="get_saved_browsers") { if(++savedReads>1 && options.savedGate) await options.savedGate; return structuredClone(saved); }
         if(command==="get_workspaces") return {version:1,profiles:(await workspaces).map(workspace=>({items:[],...workspace}))};
         if(command==="refresh_saved_browser") {
             if(options.refreshGate) await options.refreshGate;
             if(options.refreshError) throw new Error("Browser unavailable");
             return {profile:structuredClone(saved.profiles[0]),refreshed:options.refreshed !== false};
         }
-        if(command==="restore_saved_browser") return [{restored:true}];
+        if(command==="restore_saved_browser") return options.restoreResults || [{restored:true}];
         if(command==="delete_saved_browser") {
             if(options.deleteGate) await options.deleteGate;
             if(options.deleteError) throw new Error(options.deleteError);
@@ -115,6 +116,12 @@ test("a single workspace opens a browser-and-URLs chooser before adding",async()
     assert.equal(request.args.target,null);
     assert.equal(request.args.expectedSource.tabs[0].url,"https://new.test/");
     assert.equal(e.document.querySelector("#saved-browser-destination").hasAttribute("open"),false);
+});
+
+test("a failed open keeps the sync-destination warning visible",async()=>{
+    const e=await fixture([defaultWorkspace],{restoreResults:[{restored:false,error:"Browser unavailable.",warning:"Browser sync destinations were cleared."}]});
+    await e.click("Open");
+    assert.match(e.document.body.textContent,/Browser unavailable\..*Browser sync destinations were cleared\./);
 });
 
 test("Replace tabs immediately updates the selected existing browser",async()=>{
@@ -261,16 +268,17 @@ test("a slow workspace lookup cannot replace a different open menu",async()=>{
     assert.equal(e.calls.some(call=>call.command==="add_saved_browser_to_workspace"),false);
 });
 
-test("failed refresh falls back to the saved tabs without changing the workspace",async()=>{
-    const e=await fixture([defaultWorkspace],{refreshError:true}); await e.click("Add to workspace");
+test("adding a saved browser never silently refreshes its old window",async()=>{
+    const e=await fixture([defaultWorkspace]); await e.click("Add to workspace");
     assert.match(e.document.querySelector("#saved-browser-destination-status").textContent,/Showing saved tabs/);
     assert.match(e.document.querySelector("#saved-browser-source-content").textContent,/https:\/\/new\.test\//);
+    assert.equal(e.calls.some(call=>call.command==="refresh_saved_browser"),false);
     assert.equal(e.calls.some(call=>call.command==="add_saved_browser_to_workspace"),false);
 });
 
-test("a slow refresh does not reopen a chooser the user canceled",async()=>{
-    let release; const refreshGate=new Promise(resolve=>{release=resolve;});
-    const e=await fixture([defaultWorkspace],{refreshGate}); await e.click("Add to workspace");
+test("a slow saved-tab lookup does not reopen a chooser the user canceled",async()=>{
+    let release; const savedGate=new Promise(resolve=>{release=resolve;});
+    const e=await fixture([defaultWorkspace],{savedGate}); await e.click("Add to workspace");
     assert.equal(e.document.querySelector("#saved-browser-new").disabled,true,"the action waits for loading");
     await e.press("#saved-browser-destination-cancel");
     release(); await tick(); await tick();

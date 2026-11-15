@@ -37,6 +37,38 @@ ABI and distribution-specific package requirements visible.
 
 ## Evidence
 
+- The follow-up extension changes link saved tabs to an explicit browser-session
+  and window identity. Opening another set here changes that window's destination;
+  a new window opened in the same browser profile has its own destination.
+  Suggested sync can remember the user's reviewed choice, while row sync remains
+  a one-time update. Live requests are serialized, opt-out is rechecked, and
+  interrupted opens remain quarantined until reviewed. Adding saved tabs to a
+  workspace uses the saved copy rather than silently refreshing it first.
+- An independent review checked the ownership, conflicting writers, recovery,
+  and consent paths; identified races were corrected and covered by focused
+  tests. An isolated real Firefox toolbar popup on Nebula reproduced both a
+  400-pixel layout overflowing a constrained panel and an intermittent 16-pixel
+  bootstrap. The current layout measured 280 pixels wide with no horizontal
+  overflow and Connection, Live updates, and Settings on one row. The layout
+  fixture used a stub background; it is not an end-to-end bridge test. Two final
+  isolated Firefox runs passed the width, overflow and single-row toolbar checks.
+- On Windows, the complete JavaScript suite passed 434 tests and `npm run check`
+  passed. The full native suite passed 219 tests with nine opt-in tests ignored;
+  all 73 subsequently changed bridge tests passed separately. A prior full run
+  had one owned-window test fail with Windows OS error 8; it passed on rerun.
+- Firefox capture from the extension currently requires a selected, verifiable
+  profile. Chromium-family capture can still infer the wrong executable/profile
+  if a window changes during matching. Native workspace restore may reuse a
+  browser window and conservatively clears potentially affected bindings; those
+  windows require a fresh destination choice. These are release limitations,
+  not evidence that native restores automatically retain all window bindings.
+- The existing Windows preview and temporary Firefox window remain on the older
+  build. The updated source is not automatically hot-reloaded into either, and
+  no updated extension was submitted or released. An unbundled debug build was
+  made at `preview-019/window-warp-sync-review.exe`; a separate prepared Firefox
+  source at `preview-019/firefox-sync-final/extension` passed `web-ext lint`
+  with zero errors, notices, or warnings. Neither is installed or running.
+
 - `npm run check` and 402 JavaScript tests passed; the Firefox extension linted
   with zero errors, notices or warnings. Its unsigned ZIP is in the task
   visualization directory under `firefox-019-candidate/artifacts/`.

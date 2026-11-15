@@ -733,12 +733,28 @@ async fn restore_destination(
             .find(|p| p.id == id)
             .cloned()
             .ok_or("Workspace no longer exists.")?;
+        if profile.platform != std::env::consts::OS {
+            return Err("This workspace was captured on another operating system. Import or adapt its app commands before launching it here.".into());
+        }
         if saved_browser && force_new {
             for item in &mut profile.items { item.launch.new_window = true; }
         }
         let active_targets = browser_bridge::workspace_active_targets_here(&app, &profile)?;
         let desktop = platform::current_desktop_key(&app).ok();
-        let mut results = workspaces::restore(&app, &profile, &runtime.cancel_restore, desktop.as_deref(), &active_targets)?;
+        // A restore may reuse a browser window, but the desktop cannot safely
+        // identify its WebExtension window ID from a native handle alone.
+        let relink = app.state::<browser_bridge::Bridge>().invalidate_reused_browser_bindings(&app, &profile)?;
+        let mut results = workspaces::restore(&app, &profile, &runtime.cancel_restore, desktop.as_deref(), &active_targets)
+            .map_err(|error| if relink { format!("{error} Browser sync destinations were cleared; choose them again in the extension.") } else { error })?;
+        if relink && results.is_empty() {
+            return Err("Opening stopped before any windows were restored. Browser sync destinations were cleared; choose them again in the extension.".into());
+        }
+        if relink {
+            if let Some(result) = results.first_mut() {
+                let message = "Some browser sync destinations were cleared because the workspace can reuse an existing window. Choose a destination in the extension before syncing.";
+                result.warning = Some(match result.warning.take() { Some(previous) => format!("{previous} {message}"), None => message.into() });
+            }
+        }
         for index in app.state::<browser_bridge::Bridge>().focus_restored_tabs(&app, &profile, &results, &runtime.cancel_restore) {
             if let Some(result) = results.get_mut(index) {
                 let message = "Could not confirm the saved browser tab is selected. Check the browser extension or select it manually.";

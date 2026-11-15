@@ -33,7 +33,7 @@
       </div>
       <label for="list-search" id="search-label">Search saved tabs</label><input id="list-search" type="search" placeholder="Search saved tabs" autocomplete="off">
       <p id="list-count" class="hint" role="status" aria-live="polite"></p>
-      <div id="saved-panel" role="tabpanel" aria-labelledby="saved-tab"><div id="saved-browser-list" class="library-list"></div></div>
+      <div id="saved-panel" role="tabpanel" aria-labelledby="saved-tab"><p class="hint">Tabs opened in this browser use its current profile.</p><div id="saved-browser-list" class="library-list"></div></div>
       <div id="workspaces-panel" role="tabpanel" aria-labelledby="workspaces-tab" hidden><div id="workspace-list" class="library-list"></div><div class="footer-actions"><button id="create-workspace" type="button">Create workspace</button><button id="open-workspaces" type="button">Open in Window Warp</button></div></div>
     </div>
     <form id="save-browser-form" class="editor" hidden>
@@ -51,9 +51,15 @@
       <h2 id="chooser-title">Sync tabs</h2><p id="chooser-hint" class="hint"></p>
       <label for="target-destination">Destination</label><select id="target-destination"></select>
       <label id="target-item-label" for="target-item" hidden>Browser window in workspace</label><select id="target-item" hidden></select>
+      <label id="chooser-remember-row" class="check-row" hidden><input id="chooser-remember" type="checkbox">Use as this window’s current sync destination</label>
       <p id="chooser-feedback" class="feedback" role="status" aria-live="polite"></p>
       <div id="chooser-actions" class="footer-actions"><button id="chooser-review" class="primary" type="button">Review update</button><button id="chooser-cancel" type="button">Cancel</button></div>
       <div id="chooser-confirm" class="confirmation" hidden><p id="chooser-confirm-text"></p><div class="footer-actions"><button id="chooser-confirm-button" class="primary" type="button">Update saved tabs</button><button id="chooser-back" type="button">Back</button><button id="chooser-keep" type="button">Cancel</button></div></div>
+    </section>
+    <section id="open-here-review" class="editor" hidden aria-labelledby="open-here-title">
+      <h2 id="open-here-title">Open and link tabs</h2>
+      <p id="open-here-description" class="hint"></p>
+      <div class="footer-actions"><button id="open-here-confirm" class="primary" type="button">Open and link</button><button id="open-here-cancel" type="button">Cancel</button></div>
     </section>
     <form id="rename-form" class="editor" hidden><h2>Rename saved browser</h2><label for="rename-name">Name</label><input id="rename-name" maxlength="240" autocomplete="off"><p id="rename-feedback" class="feedback" role="status" aria-live="polite"></p><div class="footer-actions"><button class="primary" type="submit">Save name</button><button id="rename-cancel" type="button">Cancel</button></div></form>
   </section>

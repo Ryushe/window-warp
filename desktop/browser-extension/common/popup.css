@@ -1,6 +1,6 @@
-:root { color-scheme:dark; font-family:"Segoe UI Variable","Segoe UI",system-ui,sans-serif; background:#1c1b19; color:#f3efe6; }
+:root { width:400px; min-width:280px; max-width:100vw; color-scheme:dark; font-family:"Segoe UI Variable","Segoe UI",system-ui,sans-serif; background:#1c1b19; color:#f3efe6; }
 * { box-sizing:border-box; }
-body { width:400px; max-width:100vw; margin:0; padding:15px; font-size:13px; line-height:1.45; }
+body { width:100%; margin:0; padding:15px; font-size:13px; line-height:1.45; }
 [hidden] { display:none !important; }
 button, input, select { font:inherit; color:inherit; }
 button, select, input:not([type="checkbox"]) { border:1px solid #565049; border-radius:8px; background:#312e2b; }
@@ -12,11 +12,12 @@ input:not([type="checkbox"]), select { width:100%; min-width:0; padding:9px; }
 label:not(.toggle-button):not(.check-row) { display:block; margin:11px 0 5px; font-weight:600; }
 h2 { margin:0; font-size:15px; }
 p { margin:0; }
-.toolbar { display:flex; align-items:center; flex-wrap:wrap; gap:7px; padding-bottom:14px; border-bottom:1px solid #45403b; }
+.toolbar { display:flex; align-items:center; gap:5px; padding-bottom:14px; border-bottom:1px solid #45403b; }
 .toolbar button { margin-left:auto; }
+#settings-toggle { padding:5px; font-size:12px; }
 .toggle-button { position:relative; display:inline-flex; margin:0; }
 .toggle-button input { position:absolute; width:1px; height:1px; opacity:0; }
-.toggle-button span { display:block; padding:7px 9px; border:1px solid #565049; border-radius:8px; background:#312e2b; cursor:pointer; }
+.toggle-button span { display:block; padding:5px; border:1px solid #565049; border-radius:8px; background:#312e2b; font-size:12px; white-space:nowrap; cursor:pointer; }
 .toggle-button input:checked + span { border-color:#75c792; }
 .toggle-button input:focus-visible + span { outline:2px solid #e4c07a; outline-offset:2px; }
 .toggle-button input:disabled + span { opacity:.5; cursor:default; }
@@ -60,5 +61,8 @@ p { margin:0; }
 .sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
 .has-tip { position:relative; }
 .tooltip { visibility:hidden; position:absolute; z-index:3; left:0; top:calc(100% + 5px); width:230px; max-width:70vw; padding:8px; color:#f3efe6; background:#312e2b; border:1px solid #716a60; border-radius:7px; font-size:12px; font-weight:400; text-align:left; box-shadow:0 8px 18px #0008; }
+.primary-actions .has-tip + .has-tip .tooltip { left:auto; right:0; }
 .has-tip:hover .tooltip, .has-tip:focus .tooltip { visibility:visible; }
-@media (max-width:360px) { body { padding:12px; } .toolbar button { margin-left:0; } }
+@media (max-width:360px) { body { padding:12px; } .toolbar { flex-wrap:wrap; } .toolbar button { margin-left:0; } }
+@media (max-device-width:400px) { :root { width:100vw; } .toolbar { flex-wrap:wrap; } }
+@media (max-device-width:280px) { :root { min-width:100vw; } }

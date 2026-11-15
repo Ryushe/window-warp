@@ -200,23 +200,20 @@
         sourceContent.replaceChildren(); targetList.replaceChildren();
         document.querySelector("#saved-browser-target-empty").hidden=true;
         document.querySelector("#saved-browser-destination-subtitle").textContent=`Choose where to put these tabs in ${workspace.name}.`;
-        dialogFeedback("Checking for current browser tabs…"); dialogControls();
+        dialogFeedback("Loading saved tabs…"); dialogControls();
         if (typeof dialog.showModal === "function") dialog.showModal(); else dialog.setAttribute("open", "");
         try {
-            const [refreshResult, currentWorkspaces]=await Promise.all([
-                native.core.invoke("refresh_saved_browser", {id:profile.id}).catch(async () => {
-                    const saved=await native.core.invoke("get_saved_browsers");
-                    return {profile:saved.profiles.find(item=>item.id===profile.id),refreshed:false};
-                }),
+            const [saved, currentWorkspaces]=await Promise.all([
+                native.core.invoke("get_saved_browsers"),
                 native.core.invoke("get_workspaces")
             ]);
             if (destination !== opened) return;
-            opened.source=refreshResult.profile;
+            opened.source=saved.profiles.find(item=>item.id===profile.id);
             opened.workspace=currentWorkspaces.profiles.find(item=>item.id===workspace.id);
             if (!opened.source?.items?.[0]?.browser) throw new Error("This saved browser no longer exists.");
             if (!opened.workspace) throw new Error("This workspace no longer exists.");
             renderDestination(opened);
-            dialogFeedback(refreshResult.refreshed ? "Showing current browser tabs." : "Showing saved tabs; the original browser window could not be refreshed.");
+            dialogFeedback("Showing saved tabs. Use Sync tabs first if you want to update this set.");
             (opened.selected ? replaceButton : targetList.querySelector("input") || newButton).focus();
         } catch (error) {
             if (destination === opened) { dialogFeedback(String(error?.message || error), true); dialogControls(); }
@@ -301,9 +298,10 @@
                 try {
                     const results=await native.core.invoke("restore_saved_browser", {id:profile.id});
                     const failed=results.find(result=>!result.restored);
-                    if (failed) throw new Error(failed.error || "Could not open this saved browser.");
+                    const warning=results.find(result=>result.warning)?.warning;
+                    if (failed) throw new Error(`${failed.error || "Could not open this saved browser."}${warning ? ` ${warning}` : ""}`);
                     if (!results.some(result=>result.restored)) throw new Error("The saved browser did not open.");
-                    feedback(results.find(result=>result.warning)?.warning || `Opened ${profile.name}.`);
+                    feedback(warning || `Opened ${profile.name}.`);
                 } finally { open.disabled=deletingBrowser; }
             }));
             const sync = button("Sync tabs", () => run(async () => {
