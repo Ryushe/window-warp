@@ -33,6 +33,8 @@ node desktop/tests/windows/native.mjs
 node desktop/tests/windows/native.mjs --quick-only
 # Check bulk shortcut editing, workspace feedback and monitor selection:
 node desktop/tests/windows/native.mjs --ux-only
+# Check the workspace launcher, favorites radial and single/double sync shortcut:
+node desktop/tests/windows/native.mjs --gestures-only
 # Test the saved-browser chooser's replacement shortcut with sample data:
 node desktop/tests/windows/native.mjs --chooser-only
 # Test moving an open workspace or switching to it on another desktop:
@@ -45,6 +47,10 @@ node desktop/tests/windows/native.mjs --firefox-only
 $env:WARP_CHROME_BINARY = 'C:\path\to\chrome-for-testing\chrome.exe'
 node desktop/tests/windows/native.mjs --workspace-slow
 ```
+
+The gesture fixture saves `workspace-launcher.png` in its run directory. Its
+injected input does not replace the physical-keyboard checks in
+[`HOOK-HANDOFF.md`](../../HOOK-HANDOFF.md).
 
 Run `--desktop-only` on each supported Windows release when validating a
 release. The desktop backend uses different shell interfaces for Windows 10

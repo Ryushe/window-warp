@@ -1005,7 +1005,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
             invoke("save_workspaces", {"store": {"version": 1, "profiles": [captured, launched]}})
         click("#show-shortcuts")
         invoke("set_enabled", {"enabled": True})
-        invoke_shortcut("open-workspaces")
+        invoke("show_workspace_manager")
         wait_for("return !document.querySelector('#workspaces-page').hidden")
         before_update = invoke("get_workspaces")
         invoke_shortcut("update-workspace")
@@ -1020,7 +1020,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
         invoke_shortcut("toggle-pause")
         wait_for("return document.querySelector('#status').textContent.includes('Paused')")
         assert kwin_loaded("window-warp-pause-session") and not kwin_loaded()
-        report["checks"].extend(["pause shortcut resumes and pauses while retaining its registration", "editor shortcut captures the active owned app before taking focus", "workspace control shortcuts open browser and closest-match update draft"])
+        report["checks"].extend(["pause shortcut resumes and pauses while retaining its registration", "editor shortcut captures the active owned app before taking focus", "workspace manager and update shortcut open a closest-match review draft"])
         if "--hold" in sys.argv:
             from wayland_input import Input
             # App pulls deliberately select a matching window. Give this check
@@ -1091,7 +1091,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                 keys.release()
                 wait_for("return document.querySelector('#status').classList.contains('active')")
                 reset_window()
-                invoke_shortcut("open-workspaces")
+                invoke("show_workspace_manager")
                 wait_for("return !document.querySelector('#workspaces-page').hidden")
                 wait_window(lambda w:not w["active"],"editor takes focus before tap")
                 if "--pointer-denied" in sys.argv:
@@ -1208,7 +1208,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                     wait_window(lambda w:not w["maximizedHorizontal"] and not w["maximizedVertical"] and w["rect"] == initial,"saved floating geometry survives pause and mixed action sources")
                     report["checks"].append("native KDE pause/configuration reload preserve push history and maximize geometry across shortcut and workspace-control actions")
 
-                    invoke_shortcut("open-workspaces")
+                    invoke("show_workspace_manager")
                     wait_window(lambda w:not w["active"],"editor is previous focus before retention check")
                     chord(36); time.sleep(0.08); keys.release()
                     wait_window(lambda w:w["active"],"gesture app pull remembers previous editor focus")
@@ -1223,7 +1223,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                     destination = moved["workArea"]
                     left = dict(destination,width=destination["width"]//2)
                     right = dict(destination,x=destination["x"]+destination["width"]//2,width=destination["width"]-destination["width"]//2)
-                    invoke_shortcut("open-workspaces")
+                    invoke("show_workspace_manager")
                     wait_window(lambda w:not w["active"],"change focus after push")
                     press_retile(45)  # X
                     wait_window(lambda w:w["active"] and w["rect"] == left,"X tiles the last pushed window after focus changes")
@@ -1342,7 +1342,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                 invoke("save_config", {"config":config})
                 invoke("set_enabled", {"enabled":True})
                 reset_window()
-                invoke_shortcut("open-workspaces")
+                invoke("show_workspace_manager")
                 wait_window(lambda w:not w["active"],"editor takes focus before disabled hold")
                 chord(36)
                 time.sleep(0.8)
@@ -1667,14 +1667,19 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                 duplicate["name"] = "Other saved workspace"
                 invoke("save_workspaces", {"store":{"version":1,"profiles":[browser_capture,duplicate]}})
                 bridge = invoke("set_bridge_enabled", {"enabled":True})
-                bridge_port, token = bridge["pairingCode"].split(":", 1)
 
                 def bridge_request(action, **options):
-                    body = {"token":token, "action":action, "browser":"firefox", "clientId":"kde-owned-live", **options}
-                    req = urllib.request.Request(f"http://127.0.0.1:{bridge_port}/bridge", data=json.dumps(body).encode(),
-                        headers={"Content-Type":"text/plain", "Origin":"moz-extension://warp-fixture"}, method="POST")
-                    with urllib.request.urlopen(req, timeout=15) as response:
-                        return json.load(response)
+                    body = {"action":action, "browser":"firefox", "clientId":"kde-owned-live", **options}
+                    client = Path(__file__).resolve().parent.parent / "bridge-fixture.mjs"
+                    # The Node fixture uses WebCrypto and receives this disposable
+                    # pairing code on stdin, not in process arguments.
+                    result = subprocess.run(["node", str(client)], input=json.dumps({
+                        "pairingCode":bridge["pairingCode"], "payload":body,
+                        "origin":"moz-extension://warp-fixture"
+                    }), text=True, capture_output=True, timeout=20)
+                    if result.returncode:
+                        raise RuntimeError(f"Encrypted bridge fixture failed: {result.stderr.strip()}")
+                    return json.loads(result.stdout)
 
                 try:
                     was_enabled = invoke("get_status")["enabled"]

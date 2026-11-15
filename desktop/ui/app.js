@@ -28,9 +28,10 @@ function actionSummary(action) {
         "focus-app": "Cycle windows",
         "toggle-pause": "Pause or resume",
         "open-editor": "Edit this app",
-        "open-workspaces": "Browse workspaces",
+        "open-workspaces": "Open workspaces · hold for favorites",
         "update-workspace": "Capture workspace",
-        "sync-browser": "Sync a saved browser"
+        "sync-browser": "Sync a saved browser",
+        "sync-gesture": "Sync workspace · double press for browser"
     }[name] || "Action";
 }
 function themeStorage() {
@@ -356,7 +357,7 @@ function render() {
     $("#hold-enabled").checked = config.settings?.holdTileEnabled ?? true;
     $("#hold-delay").value = config.settings?.holdDelayMs ?? 400;
     $("#hold-mode").value = config.settings?.holdMode ?? "tile";
-    $("#hold-hint").textContent = "Tap to pull or send the app. Hold to tile from the original pointer position, or choose a window in the radial picker. Release in the center to cancel; Escape also cancels.";
+    $("#hold-hint").textContent = "Tap an app shortcut to pull or send it; hold to tile or choose a window. Hold the workspace shortcut for favorite workspaces. Release in the center to cancel; Escape also cancels.";
     filterBindings();
     controls();
 }

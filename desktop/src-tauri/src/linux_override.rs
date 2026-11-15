@@ -3,7 +3,10 @@
 //! Meta chords, the same way System Settings does.
 
 use crate::config::Config;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
 struct Borrowed {
     action: Vec<String>,
@@ -13,6 +16,11 @@ struct Borrowed {
 
 static BORROWED: Mutex<Vec<Borrowed>> = Mutex::new(Vec::new());
 static RECORDING: Mutex<bool> = Mutex::new(false);
+static RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn recording() -> bool {
+    RECORDING_ACTIVE.load(Ordering::SeqCst)
+}
 
 pub fn borrowing() -> bool {
     BORROWED
@@ -84,12 +92,29 @@ pub fn set_recording(blocked: bool) -> Result<(), String> {
     if *recording == blocked {
         return Ok(());
     }
-    let _: () = with_registry(|registry| {
+    if blocked {
+        // Ignore physical callbacks immediately and ask the worker to drop any
+        // picker and pending press. Do not wait here: opening a picker may need
+        // the UI thread on which this recording command is being handled.
+        RECORDING_ACTIVE.store(true, Ordering::SeqCst);
+        if let Err(error) = crate::linux_gestures::cancel_pending() {
+            RECORDING_ACTIVE.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+    }
+    let result: Result<(), String> = with_registry(|registry| {
         registry
             .call("blockGlobalShortcuts", &blocked)
             .map_err(|error| format!("Cannot reach KDE shortcut recording: {error}"))
-    })?;
+    });
+    if let Err(error) = result {
+        if blocked {
+            RECORDING_ACTIVE.store(false, Ordering::SeqCst);
+        }
+        return Err(error);
+    }
     *recording = blocked;
+    RECORDING_ACTIVE.store(blocked, Ordering::SeqCst);
     Ok(())
 }
 

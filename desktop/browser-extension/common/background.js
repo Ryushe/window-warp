@@ -13,6 +13,95 @@ let installation;
 const closingWindows = new Set();
 let lastLiveState = "";
 const inFlightRequests = new Set();
+const bridgeEncoder = new TextEncoder();
+const bridgeDecoder = new TextDecoder();
+const bridgeProof = "window-warp-bridge-proof-v1";
+const bridgePlaintextLimit = 4 * 1024 * 1024;
+
+function bridgeHex(bytes) {
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+function bridgeUnhex(value, length) {
+    if (typeof value !== "string" || value.length !== length * 2 || !/^[0-9a-f]+$/.test(value)) throw new Error("Invalid secure bridge value");
+    return Uint8Array.from(value.match(/../g), part => parseInt(part, 16));
+}
+function bridgeBase64(bytes) {
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += 8192) binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+    return btoa(binary);
+}
+function bridgeUnbase64(value, limit) {
+    if (typeof value !== "string" || value.length > Math.ceil(limit / 3) * 4 || value.length % 4 !== 0) throw new Error("Invalid secure bridge response");
+    const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
+    for (let index = 0; index < value.length - padding; index++) {
+        const char = value.charCodeAt(index);
+        if (!((char >= 65 && char <= 90) || (char >= 97 && char <= 122) || (char >= 48 && char <= 57) || char === 43 || char === 47)) throw new Error("Invalid secure bridge response");
+    }
+    const binary = atob(value);
+    if (binary.length > limit) throw new Error("Secure bridge response is too large");
+    return Uint8Array.from(binary, char => char.charCodeAt(0));
+}
+function bridgeAad(direction, client, challenge, requestIv = "") {
+    return bridgeEncoder.encode(`window-warp/bridge/v1/${direction}/${client}/${challenge}${requestIv ? `/${requestIv}` : ""}`);
+}
+async function bridgePost(body, timeoutMs = 5000) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const response = await fetch(`http://127.0.0.1:${bridgePort}/bridge`, {
+            method:"POST", headers:{"Content-Type":"text/plain"}, body:JSON.stringify(body),
+            redirect:"error", credentials:"omit", cache:"no-store", signal:controller.signal
+        });
+        if (!response.ok && response.ok !== undefined) throw new Error("Bridge request failed");
+        const limit = body.action === "challenge" ? 4096 : Math.ceil((bridgePlaintextLimit + 16) / 3) * 4 + 4096;
+        const advertised = response.headers?.get("content-length");
+        if (advertised && Number(advertised) > limit) { await response.body?.cancel(); throw new Error("Bridge response too large"); }
+        const reader = response.body?.getReader();
+        if (!reader) throw new Error("Cannot read secure bridge response");
+        const chunks = []; let total = 0;
+        while (true) {
+            const part = await reader.read();
+            if (part.done) break;
+            total += part.value.byteLength;
+            if (total > limit) { await reader.cancel(); throw new Error("Bridge response too large"); }
+            chunks.push(part.value);
+        }
+        const bytes = new Uint8Array(total); let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+        return JSON.parse(bridgeDecoder.decode(bytes));
+    } finally { clearTimeout(timeout); }
+}
+
+async function secureSnapshot(token, payload) {
+    let key, client, challenge;
+    try {
+        key = await crypto.subtle.importKey("raw", bridgeUnhex(token, 16), {name:"AES-GCM"}, false, ["encrypt", "decrypt"]);
+        client = bridgeHex(crypto.getRandomValues(new Uint8Array(32)));
+        challenge = await bridgePost({action:"challenge", nonce:client});
+    } catch { return {error:"Cannot reach Window Warp securely. Open the app and check the pairing code."}; }
+    try {
+        bridgeUnhex(challenge?.challenge, 16);
+        const iv = bridgeUnhex(challenge?.iv, 12);
+        const proof = bridgeUnbase64(challenge?.proof, 128);
+        const verified = await crypto.subtle.decrypt({name:"AES-GCM", iv, additionalData:bridgeAad("proof", client, challenge.challenge), tagLength:128}, key, proof);
+        if (bridgeDecoder.decode(verified) !== bridgeProof) throw new Error("Invalid bridge proof");
+    } catch { return {error:"Cannot verify Window Warp. Update the desktop app and extension, then reconnect using the current pairing code."}; }
+    let actionSent = false;
+    try {
+        // Browser tabs and the request payload are not read until the desktop
+        // proves it knows the pairing key. The key itself is never sent.
+        const plaintext = bridgeEncoder.encode(JSON.stringify(await payload()));
+        if (plaintext.length > bridgePlaintextLimit) return {error:"The browser request is too large. Close some tabs and try again."};
+        const requestIv = bridgeHex(crypto.getRandomValues(new Uint8Array(12)));
+        const encrypted = await crypto.subtle.encrypt({name:"AES-GCM", iv:bridgeUnhex(requestIv, 12), additionalData:bridgeAad("request", client, challenge.challenge), tagLength:128}, key, plaintext);
+        actionSent = true;
+        const result = await bridgePost({action:"secure", challenge:challenge.challenge, iv:requestIv, ciphertext:bridgeBase64(new Uint8Array(encrypted))}, 120000);
+        const responseIv = bridgeUnhex(result?.iv, 12);
+        const response = bridgeUnbase64(result?.ciphertext, bridgePlaintextLimit + 16);
+        const decrypted = await crypto.subtle.decrypt({name:"AES-GCM", iv:responseIv, additionalData:bridgeAad("response", client, challenge.challenge, requestIv), tagLength:128}, key, response);
+        return JSON.parse(bridgeDecoder.decode(decrypted));
+    } catch { return {error:actionSent ? "Cannot verify the Window Warp result. Check Window Warp before trying again; the action may have completed." : "Could not prepare the browser request. Try again."}; }
+}
 
 function managedInstallation() {
     installation ||= fetch(api.runtime.getURL("warp-managed.json")).then(response => response.json()).then(value => typeof value.id === "string" ? value.id : "").catch(() => "");
@@ -61,16 +150,17 @@ async function snapshotRequest(action, options) {
         settings.clientId = crypto.randomUUID();
         await api.storage.local.set({clientId:settings.clientId});
     }
-    const open = ["poll", "status", "disconnect", "set-live", "create-workspace", "open-workspaces", "get-saved-tabs", "get-workspace-items", "rename-saved-browser", "open-saved-browser", "open-workspace", "operation-status", "focus-result"].includes(action) ? [] : await api.windows.getAll({populate:true, windowTypes:["normal"]});
-    const windows = open.filter(window => !window.incognito && !closingWindows.has(window.id)).map(window => {
-        const tabs = (window.tabs || []).filter(tab => typeof tab.url === "string" && tab.url.length > 0);
-        return {id:window.id, title:tabs.find(tab=>tab.active)?.title || "", x:window.left, y:window.top, width:window.width, height:window.height,
-            activeTab:Math.max(1, tabs.findIndex(tab=>tab.active)+1), tabs:tabs.map(tab=>({url:tab.url,title:tab.title || ""}))};
-    }).filter(window => window.tabs.length > 0);
     try {
-        const response = await fetch(`http://127.0.0.1:${bridgePort}/bridge`, {method:"POST", headers:{"Content-Type":"text/plain"},
-            body:JSON.stringify({token, action, clientId:settings.clientId, installationId:await managedInstallation(), browser:firefox ? "firefox" : "chromium", supportsFocus:true, profilePath:open.length ? settings.profilePath || "" : "", profileName:open.length ? settings.profileName || "" : "", windows, ...options})});
-        const result = await response.json();
+        const result = await secureSnapshot(token, async () => {
+            const open = ["poll", "status", "disconnect", "set-live", "create-workspace", "open-workspaces", "get-saved-tabs", "get-workspace-items", "rename-saved-browser", "open-saved-browser", "open-workspace", "operation-status", "focus-result"].includes(action) ? [] : await api.windows.getAll({populate:true, windowTypes:["normal"]});
+            const windows = open.filter(window => !window.incognito && !closingWindows.has(window.id)).map(window => {
+                const tabs = (window.tabs || []).filter(tab => typeof tab.url === "string" && tab.url.length > 0);
+                return {id:window.id, title:tabs.find(tab=>tab.active)?.title || "", x:window.left, y:window.top, width:window.width, height:window.height,
+                    activeTab:Math.max(1, tabs.findIndex(tab=>tab.active)+1), tabs:tabs.map(tab=>({url:tab.url,title:tab.title || ""}))};
+            }).filter(window => window.tabs.length > 0);
+            const safeOptions = {...options}; delete safeOptions.token; delete safeOptions.action;
+            return {action, clientId:settings.clientId, installationId:await managedInstallation(), browser:firefox ? "firefox" : "chromium", supportsFocus:true, profilePath:open.length ? settings.profilePath || "" : "", profileName:open.length ? settings.profileName || "" : "", windows, ...safeOptions};
+        });
         if (["poll", "status"].includes(action) && !result.error) liveEnabled = !!result.live && !!settings.liveSharing;
         if (action === "status" && result.extensionVersion && api.runtime.getManifest) result.updatePending = newerVersion(result.extensionVersion, api.runtime.getManifest().version);
         return result;

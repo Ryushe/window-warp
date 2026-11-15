@@ -144,13 +144,21 @@
         if (command.kind === "pointer-area") {
             var point = command.point;
             var outputs = Warp.screens();
+            function contains(output) {
+                var r = output.geometry;
+                return point.x >= r.x && point.x < r.x + r.width &&
+                    point.y >= r.y && point.y < r.y + r.height;
+            }
             function distance(output) {
                 var r = output.geometry;
                 var dx = Math.max(r.x-point.x, 0, point.x-r.x-r.width);
                 var dy = Math.max(r.y-point.y, 0, point.y-r.y-r.height);
                 return dx*dx+dy*dy;
             }
-            outputs.sort(function(a,b) { return distance(a)-distance(b); });
+            // Outputs own their left/top edges but not their right/bottom
+            // edges. Prefer containment before distance so a shared boundary
+            // belongs to the output actually under the pointer.
+            outputs.sort(function(a,b) { return Number(contains(b))-Number(contains(a)) || distance(a)-distance(b); });
             if (!outputs.length) throw new Error("No connected output is available.");
             reply(job, rect(Warp.area(outputs[0])));
             return;
@@ -159,8 +167,31 @@
             var picker = Warp.windows().filter(function(w) {
                 return !w.deleted && Number(w.pid || 0) === WARP_CONTROL.ownPid && String(w.caption) === "Window Warp Picker";
             })[0];
-            if (picker) { picker.keepAbove = true; picker.frameGeometry = command.bounds; Warp.focus(picker); }
-            reply(job, !!picker);
+            if (!picker) { reply(job, false); return; }
+            picker.keepAbove = true;
+            // A reused picker may belong to an earlier virtual desktop. Put
+            // it on the current one instead of switching the user away.
+            if (!picker.onAllDesktops) {
+                if (typeof workspace.currentDesktop === "number") picker.desktop = workspace.currentDesktop;
+                else picker.desktops = [workspace.currentDesktop];
+            }
+            // An empty activity list already means all activities. Otherwise
+            // move the picker to this activity before focusing it; do not
+            // switch the user's current activity to the picker's old one.
+            if (picker.activities && picker.activities.length && workspace.currentActivity &&
+                picker.activities.indexOf(workspace.currentActivity) < 0) {
+                picker.activities = [workspace.currentActivity];
+            }
+            Warp.focus(picker, true);
+            var current = picker.frameGeometry;
+            var placed = ["x", "y", "width", "height"].every(function(key) {
+                return Math.abs(current[key] - command.bounds[key]) <= 1;
+            });
+            // A freshly mapped Wayland window can commit a default position
+            // after its first configure. Reapply until a later query confirms
+            // the requested rectangle, rather than acknowledging the setter.
+            if (!placed) picker.frameGeometry = command.bounds;
+            reply(job, placed);
             return;
         }
         if (command.kind === "app-pull") {

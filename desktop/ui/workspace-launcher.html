@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Open a workspace</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="workspace-launcher.css">
+  <script src="theme.js"></script>
+  <script src="workspace-launcher.js" defer></script>
+</head>
+<body class="workspace-launcher-body">
+  <div class="launcher-shell" role="dialog" aria-labelledby="launcher-title">
+    <header class="launcher-header">
+      <div>
+        <h1 id="launcher-title">Open a workspace</h1>
+        <p>Search or choose a workspace to open.</p>
+      </div>
+      <button id="launcher-close" class="launcher-close" type="button" aria-label="Close workspace launcher" title="Close">×</button>
+    </header>
+    <label class="launcher-search">
+      <span class="visually-hidden">Search workspaces</span>
+      <input id="launcher-search" type="search" placeholder="Search workspaces" autocomplete="off" spellcheck="false">
+    </label>
+    <p id="launcher-status" class="launcher-status" role="status" aria-live="polite"></p>
+    <div id="launcher-results" class="launcher-results" aria-live="polite" hidden></div>
+    <section id="launcher-choice" class="launcher-choice" aria-labelledby="launcher-choice-title" hidden>
+      <h2 id="launcher-choice-title">Already open on another desktop</h2>
+      <p id="launcher-choice-description"></p>
+      <div id="launcher-locations"></div>
+      <button id="launcher-choice-cancel" type="button">Cancel</button>
+    </section>
+    <div id="launcher-list" class="launcher-list" aria-busy="true"></div>
+    <footer class="launcher-footer">
+      <button id="launcher-manage" type="button">Manage workspaces</button>
+      <span>Choose up to 8 favorites for the hold menu.</span>
+    </footer>
+  </div>
+</body>
+</html>

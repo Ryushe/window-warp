@@ -179,6 +179,14 @@ impl Default for Config {
                     "float",
                 ),
                 shortcut(
+                    "Sync workspace or browser",
+                    "Ctrl+Super+Y",
+                    "sync-gesture",
+                    "",
+                    "burner",
+                    "float",
+                ),
+                shortcut(
                     "Pause / resume shortcuts",
                     "Super+Semicolon",
                     "toggle-pause",
@@ -370,6 +378,7 @@ impl Config {
                 "open-workspaces",
                 "update-workspace",
                 "sync-browser",
+                "sync-gesture",
             ]
             .contains(&binding.action.as_str())
             {
@@ -502,6 +511,7 @@ mod tests {
                 ("Super+O", "open-workspaces", "", "burner", "float"),
                 ("Super+Y", "update-workspace", "", "burner", "float"),
                 ("Shift+Super+Y", "sync-browser", "", "burner", "float"),
+                ("Ctrl+Super+Y", "sync-gesture", "", "burner", "float"),
                 ("Super+Semicolon", "toggle-pause", "", "burner", "float"),
                 ("Super+Z", "toggle-maximize", "", "burner", "float"),
                 ("Super+Q", "close-window", "", "burner", "float"),

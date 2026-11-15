@@ -114,6 +114,7 @@
         <div class="setting-body">
         <div id="firefox-store-setup">
           <p>Get a pairing code, then paste it into the Window Warp extension in Firefox. After connecting, choose when to share your tabs in the extension.</p>
+          <p>Upgrading from 0.1.8? First reload your prepared extension in the browser, then get a new pairing code and connect again. Store-installed extensions update through the browser.</p>
           <div class="footer-actions extension-actions"><button id="open-firefox-addon" type="button" hidden>Get Firefox add-on</button><button id="get-browser-code" type="button">Get pairing code</button><button id="copy-browser-code" type="button" disabled>Copy code</button></div>
         </div>
         <label>Pairing code<input id="browser-bridge-code" readonly spellcheck="false" placeholder="Get a pairing code to connect"></label>
@@ -157,11 +158,11 @@
         </div>
       </details>
       <details class="setting-item">
-        <summary><span>Hold behavior</span><small>Window tiling and picker</small></summary>
+        <summary><span>Hold behavior</span><small>Window tiling and workspace favorites</small></summary>
         <div class="setting-body">
         <label class="enabled-field"><input type="checkbox" id="hold-enabled" checked> Hold app-pull shortcuts</label>
         <label>While held<select id="hold-mode"><option value="tile">Mouse tiling</option><option value="radial">Radial window picker</option></select></label>
-        <label>Delay (milliseconds)<input id="hold-delay" type="number" min="100" max="5000" step="1" value="400"></label>
+        <label>Hold delay for apps and workspaces (milliseconds)<input id="hold-delay" type="number" min="100" max="5000" step="1" value="400"></label>
         <p id="hold-hint"></p>
         </div>
       </details>
@@ -324,7 +325,7 @@
       </div>
       <div class="binding-body"><div class="binding-inner">
       <div class="binding-top"><label class="label-field">Name<input data-field="label" maxlength="120" placeholder="e.g. Focus Firefox"></label><div class="key-field"><label>Shortcut<input data-field="shortcut" readonly placeholder="Click, then press C, X, or another key" spellcheck="false"></label><div class="mod-row"><button type="button" data-mod="Super" aria-pressed="false">Super</button><button type="button" data-mod="Ctrl" aria-pressed="false">Ctrl</button><button type="button" data-mod="Alt" aria-pressed="false">Alt</button><button type="button" data-mod="Shift" aria-pressed="false">Shift</button><button type="button" class="clear-shortcut">Clear</button></div></div></div>
-      <div class="binding-bottom"><label>Action<select data-field="action"><optgroup label="Movement"><option value="push">Push window</option><option value="pull">Bring the last window back</option><option value="tile">Tile window</option><option value="toggle-maximize">Maximize or restore</option><option value="close-window">Close the window</option></optgroup><optgroup label="Focus"><option value="pull-app">Bring an app to the main monitor</option><option value="focus-app">Cycle that app's windows</option></optgroup><optgroup label="Controls"><option value="toggle-pause">Pause or resume shortcuts</option><option value="open-editor">Edit the shortcut for this app</option><option value="open-workspaces">Browse workspaces</option><option value="update-workspace">Capture or update a workspace</option><option value="sync-browser">Sync a saved browser</option></optgroup></select></label><label class="match-field" hidden>App identifier<input data-field="appMatch" maxlength="32768" spellcheck="false"><small class="match-hint"></small></label></div>
+      <div class="binding-bottom"><label>Action<select data-field="action"><optgroup label="Movement"><option value="push">Push window</option><option value="pull">Bring the last window back</option><option value="tile">Tile window</option><option value="toggle-maximize">Maximize or restore</option><option value="close-window">Close the window</option></optgroup><optgroup label="Focus"><option value="pull-app">Bring an app to the main monitor</option><option value="focus-app">Cycle that app's windows</option></optgroup><optgroup label="Controls"><option value="toggle-pause">Pause or resume shortcuts</option><option value="open-editor">Edit the shortcut for this app</option><option value="open-workspaces">Open workspaces; hold for favorites</option><option value="update-workspace">Capture or update a workspace</option><option value="sync-browser">Sync a saved browser</option><option value="sync-gesture">Sync workspace; double press for browser</option></optgroup></select></label><label class="match-field" hidden>App identifier<input data-field="appMatch" maxlength="32768" spellcheck="false"><small class="match-hint"></small></label></div>
       <label class="alternative-matches" hidden>Additional app identifiers<textarea class="app-matches" rows="3" spellcheck="false" placeholder="One identifier per line"></textarea><small>Any listed identifier can match. Windows-specific criteria take precedence on Windows.</small></label>
       <div class="push-options" hidden><label>Direction<select class="push-direction"><option value="left">Left</option><option value="right">Right</option></select></label><label class="enabled-field"><input class="push-center" type="checkbox"> Center the pointer</label></div>
       <div class="tile-options" hidden><label>Side<select class="tile-side"><option value="left">Left half</option><option value="right">Right half</option><option value="up">Top half</option><option value="down">Bottom half</option></select></label></div>

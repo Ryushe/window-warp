@@ -9,7 +9,7 @@ Install the `base-devel` package group, then from this directory run:
 
 ```sh
 makepkg --syncdeps --cleanbuild
-sudo pacman -U ./window-warp-0.1.8-2-x86_64.pkg.tar.zst
+sudo pacman -U ./window-warp-0.1.9-1-x86_64.pkg.tar.zst
 ```
 
 The build downloads the locked Rust dependencies, compiles the app and
@@ -39,7 +39,7 @@ After restarting, rebuild this local checkout against the installed KWin SDK:
 
 ```sh
 makepkg --syncdeps --cleanbuild --force
-sudo pacman -U ./window-warp-0.1.8-2-x86_64.pkg.tar.zst
+sudo pacman -U ./window-warp-0.1.9-1-x86_64.pkg.tar.zst
 ```
 
 Other unrelated package conflicts can still prevent a system update. This

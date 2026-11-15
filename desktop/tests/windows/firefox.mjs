@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import {fileURLToPath, pathToFileURL} from "node:url";
+import {requestBridge} from "../bridge-fixture.mjs";
 
 const samePath = (left,right) => path.resolve(left).toLowerCase() === path.resolve(right).toLowerCase();
 const urlKey = value => new URL(value).protocol === "file:" ? path.resolve(fileURLToPath(value)).toLowerCase() : value;
@@ -140,8 +141,7 @@ export async function testFirefox({output,marker,native,invoke,evaluate,wait,cli
 
         const bridge = await invoke("set_bridge_enabled", {enabled:true});
         try {
-            const [port,token] = bridge.pairingCode.split(":");
-            const send = async body => (await fetch(`http://127.0.0.1:${port}/bridge`, {method:"POST",headers:{"Content-Type":"text/plain","Origin":"moz-extension://fixture"},body:JSON.stringify({token,browser:"firefox",profilePath:profiles[0],profileName:"Fixture",...body})})).json();
+            const send = body => requestBridge(bridge.pairingCode, {browser:"firefox",profilePath:profiles[0],profileName:"Fixture",...body}, "moz-extension://fixture");
             const status = await send({action:"status",windows:[]});
             assert.equal(status.workspace,captured.name);
             const tabs = structuredClone(item.browser.tabs).reverse();
@@ -152,8 +152,11 @@ export async function testFirefox({output,marker,native,invoke,evaluate,wait,cli
             const updated = (await invoke("get_workspaces")).profiles[0].items[0];
             assert.deepEqual(updated.browser.tabs,tabs);
             assert.deepEqual(updated.window.rect,requested,"URL update must not change placement");
-            const invalid = await send({token:"wrong",action:"update",windows:[extWindow]});
-            assert.match(invalid.error,/pairing code/);
+            const [port, token] = bridge.pairingCode.split(":");
+            const wrongCode = `${port}:${token[0] === "0" ? "1" : "0"}${token.slice(1)}`;
+            await assert.rejects(requestBridge(wrongCode, {browser:"firefox",action:"update",windows:[extWindow]}, "moz-extension://fixture"));
+            assert.deepEqual((await invoke("get_workspaces")).profiles[0].items[0].browser.tabs,tabs,
+                "an unauthenticated client cannot update the workspace");
             checks.push("local paired extension updates only the active owned Firefox workspace and rejects a wrong code");
         } finally { await invoke("set_bridge_enabled", {enabled:false}); }
 

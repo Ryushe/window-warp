@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from PyQt5.QtCore import QCoreApplication, QObject, QTimer, pyqtSlot, Q_CLASSINFO
 from PyQt5.QtDBus import QDBusConnection, QDBusMessage
@@ -36,7 +37,21 @@ def call(method, *args):
 
 with tempfile.TemporaryDirectory(prefix="window-warp-pointer-probe-") as folder:
     script = Path(folder) / "pointer.js"
-    script.write_text(f'callDBus("{service}", "/Probe", "com.windowwarp.PointerProbe", "receive", JSON.stringify({{x:Math.round(workspace.cursorPos.x),y:Math.round(workspace.cursorPos.y)}}));')
+    if sys.argv[1:] == ["--radial"]:
+        # The nested test desktop has one owned picker. Read KWin's logical
+        # compositor geometry, rather than Wayland client-local coordinates.
+        script.write_text(f'''var modern = "activeWindow" in workspace;
+var all = Array.prototype.slice.call(modern ? workspace.stackingOrder : workspace.clientList());
+var picker = all.filter(function(w) {{ return !w.deleted && String(w.caption) === "Window Warp Picker"; }})[0];
+var frame = picker ? picker.frameGeometry : null;
+callDBus("{service}", "/Probe", "com.windowwarp.PointerProbe", "receive", JSON.stringify({{
+  pointer:{{x:Math.round(workspace.cursorPos.x),y:Math.round(workspace.cursorPos.y)}},
+  frame:frame ? {{x:Math.round(frame.x),y:Math.round(frame.y),width:Math.round(frame.width),height:Math.round(frame.height)}} : null
+}}));''')
+    elif sys.argv[1:]:
+        raise ValueError("Usage: pointer_probe.py [--radial]")
+    else:
+        script.write_text(f'callDBus("{service}", "/Probe", "com.windowwarp.PointerProbe", "receive", JSON.stringify({{x:Math.round(workspace.cursorPos.x),y:Math.round(workspace.cursorPos.y)}}));')
     assert call("loadScript", str(script), name) >= 0
     try:
         call("start")

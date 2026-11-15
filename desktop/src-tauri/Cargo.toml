@@ -1,6 +1,6 @@
 [package]
 name = "window-warp"
-version = "0.1.8"
+version = "0.1.9"
 description = "Window shortcuts for Windows and KDE Plasma"
 edition = "2021"
 rust-version = "1.90"
@@ -15,6 +15,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 lz4_flex = "0.11"
+aes-gcm = "0.10"
+base64 = "0.23"
+getrandom = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5"

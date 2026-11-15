@@ -11,6 +11,7 @@ import {testFirefox} from "./firefox.mjs";
 import {summarizeForeground} from "./foreground-timing.mjs";
 import {testChromium} from "./chromium.mjs";
 import {testFirefoxExtension} from "./firefox-extension.mjs";
+import {requestBridge} from "../bridge-fixture.mjs";
 
 if (process.platform !== "win32") throw new Error("This fixture requires Windows");
 const firefoxProfileLock = process.argv.includes("--firefox-profile-lock");
@@ -26,9 +27,10 @@ const firefoxExtensionOnly = process.argv.includes("--firefox-extension-only");
 const fastOnly = process.argv.includes("--fast-only");
 const holdLetterOnly = process.argv.includes("--hold-letter-only");
 const holdEditorOnly = process.argv.includes("--hold-editor-only");
+const gesturesOnly = process.argv.includes("--gestures-only");
 const computerTapOnly = process.argv.includes("--computer-tap-only");
 const hookOnly = process.argv.includes("--hook-only");
-const quickOnly = process.argv.includes("--quick-only") || hookOnly || fastOnly || positionOnly || workspaceOnly || desktopOnly || reuseOnly || chromiumOnly || chooserOnly || uxOnly || firefoxExtensionOnly || holdLetterOnly || holdEditorOnly || computerTapOnly;
+const quickOnly = process.argv.includes("--quick-only") || hookOnly || fastOnly || positionOnly || workspaceOnly || desktopOnly || reuseOnly || chromiumOnly || chooserOnly || uxOnly || firefoxExtensionOnly || holdLetterOnly || holdEditorOnly || computerTapOnly || gesturesOnly;
 const firefoxOnly = process.argv.includes("--firefox-only") || firefoxProfileLock;
 const runFirefox = firefoxOnly || process.argv.includes("--firefox");
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -64,11 +66,12 @@ const override = {
     app:{appDirectoriesOverride:state, windows:[{
         label:"main", title:marker, width:1050, height:760, minWidth:760, minHeight:560,
         additionalBrowserArgs:`--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`
-    }, ...JSON.parse(fs.readFileSync(path.join(desktop,"src-tauri/tauri.conf.json"),"utf8")).app.windows.filter(w=>["radial","quick"].includes(w.label)).map(w=>({...w,additionalBrowserArgs:`--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`}))]}
+    }, ...JSON.parse(fs.readFileSync(path.join(desktop,"src-tauri/tauri.conf.json"),"utf8")).app.windows.filter(w=>["radial","quick","workspace-launcher"].includes(w.label)).map(w=>({...w,additionalBrowserArgs:`--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`}))]}
 };
 fs.writeFileSync(path.join(output, "build-config.json"), JSON.stringify(override, null, 2));
 const actions = ["push-left", "push-right", "pull", "tile-left", "tile-right", "toggle-pause", "open-editor", "open-workspaces", "update-workspace"];
 if (chromiumOnly) actions.push("sync-browser");
+if (gesturesOnly) actions.push("sync-gesture");
 const config = {version:1, settings:{mainMonitor:0,burnerMonitor:2,enableOnLaunch:false,quickModifier:"Alt"}, bindings:actions.map((action,index) => ({
     label:action, shortcut:`Ctrl+Alt+Shift+F${13+index}`, action, enabled:true, appMatch:"", mainMonitorAction:"burner", burnerLayout:"float"
 }))};
@@ -224,6 +227,128 @@ try {
     }
     const press = f => native("press",{key:0x70 + f - 1});
     const paused = wanted => until(() => invoke("get_status"), s => s.enabled !== wanted, wanted ? "paused" : "active");
+    if (gesturesOnly) {
+        const mainWindow = await native("app_window");
+        await native("focus", {window:fixture.windows[0]});
+        const owned = await until(async() => (await invoke("get_windows")).find(w => w.id === String(fixture.windows[0]) && w.pid === fixture.pid), Boolean, "workspace fixture window", 30000);
+        const capture = await invoke("capture_workspace", {name:"Gesture fixture"});
+        capture.profile.items = capture.profile.items.filter(item => item.window.id === owned.id && item.window.pid === fixture.pid);
+        assert.equal(capture.profile.items.length, 1);
+        await invoke("save_workspaces", {store:{version:1,profiles:[capture.profile]}});
+        const gestureConfig = await invoke("get_config");
+        gestureConfig.settings.holdDelayMs = 350;
+        // The workspace radial has its own hold behavior even when app holds
+        // are disabled or use tile mode.
+        gestureConfig.settings.holdTileEnabled = false;
+        gestureConfig.settings.holdMode = "tile";
+        await invoke("save_config", {config:gestureConfig});
+        await invoke("set_enabled", {enabled:true});
+        await native("app_close", {window:mainWindow});
+        await until(()=>native("app_state",{window:mainWindow}), state=>!state.visible, "hide editor before workspace shortcut");
+
+        // Ctrl+Alt+Shift+F20 is the fixture's workspace shortcut. Test a
+        // registered chord as well as the shared native hold/release tracker.
+        await native("press", {key:0x83,window:fixture.windows[0]});
+        const launcher = await until(()=>native("app_window").catch(()=>null), Boolean, "workspace tap opens launcher", 5000);
+        assert.equal((await native("fixture_window_state",{window:launcher})).visible, true);
+        const launcherTarget = await until(async()=>{
+            try { return (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(target=>target.type === "page" && /\/workspace-launcher\.html$/.test(target.url)); }
+            catch { return null; }
+        }, Boolean, "workspace launcher WebView");
+        const launcherSocket = new WebSocket(launcherTarget.webSocketDebuggerUrl);
+        await new Promise((resolve,reject)=>{launcherSocket.addEventListener("open",resolve,{once:true});launcherSocket.addEventListener("error",reject,{once:true});});
+        let launcherId = 0;
+        const launcherCall = (method,params={}) => new Promise((resolve,reject)=>{
+            const id=++launcherId;
+            const timer=setTimeout(()=>{launcherSocket.removeEventListener("message",listener);reject(new Error("Launcher WebView timed out"));},10000);
+            const listener=event=>{
+                const response=JSON.parse(event.data); if(response.id!==id)return;
+                clearTimeout(timer);launcherSocket.removeEventListener("message",listener);
+                response.error ? reject(new Error(JSON.stringify(response.error))) : resolve(response.result);
+            };
+            launcherSocket.addEventListener("message",listener);
+            launcherSocket.send(JSON.stringify({id,method,params}));
+        });
+        try {
+            await until(async()=>{
+                const result=await launcherCall("Runtime.evaluate",{expression:"document.querySelector('#launcher-list')?.textContent.includes('Gesture fixture')",returnByValue:true});
+                return result.result?.value;
+            },Boolean,"workspace appears in launcher");
+            const screenshot=await launcherCall("Page.captureScreenshot");
+            fs.writeFileSync(path.join(output,"workspace-launcher.png"),Buffer.from(screenshot.data,"base64"));
+        } finally { launcherSocket.close(); }
+        await invoke("hide_workspace_launcher");
+        await until(()=>native("fixture_window_state",{window:launcher}), state=>!state.visible, "workspace launcher closes");
+        checks.push("workspace shortcut tap opens the dedicated launcher");
+
+        // Without favorites, a held shortcut opens the list only on release.
+        await invoke("set_workspace_favorites", {ids:[]});
+        await native("hold_start", {key:0x83,window:fixture.windows[0]});
+        try {
+            await sleep(650);
+            assert.equal(await invoke("radial_view"), null);
+            assert.equal((await native("fixture_window_state",{window:launcher})).visible, false);
+            await native("key_up");
+            await until(()=>native("fixture_window_state",{window:launcher}), state=>state.visible, "no-favorites hold falls back to launcher");
+        } finally { await native("key_up").catch(()=>{}); }
+        await invoke("hide_workspace_launcher");
+        checks.push("workspace hold without favorites waits for release and opens the launcher");
+
+        await invoke("set_workspace_favorites", {ids:[capture.profile.id]});
+        const area = owned.workArea;
+        const center = {x:area.x+Math.floor(area.width/2),y:area.y+Math.floor(area.height/2)};
+        const moved = {...owned.rect,x:owned.rect.x+80,y:owned.rect.y+60};
+        await native("place",{window:fixture.windows[0],rect:moved});
+        await native("pointer", center);
+        await native("hold_start", {key:0x83,window:fixture.windows[0]});
+        try {
+            await until(()=>invoke("radial_view"), view=>view?.labels?.includes("Gesture fixture"), "workspace hold shows favorites", 5000);
+            await native("pointer", {x:center.x,y:center.y-75});
+            await until(()=>invoke("radial_view"), view=>view?.selected===0, "pointer selects favorite");
+            await native("key_up");
+            await until(()=>invoke("radial_view"), view=>view===null, "favorite radial closes on release");
+            await until(async()=>(await invoke("get_windows")).find(w=>w.id===owned.id && w.pid===fixture.pid), w=>w && JSON.stringify(w.rect)===JSON.stringify(owned.rect), "selected workspace restores owned window", 30000);
+        } finally { await native("key_up").catch(()=>{}); }
+        await invoke("hide_workspace_launcher");
+        checks.push("workspace hold shows the chosen favorite and release restores it");
+
+        await native("hold_start", {key:0x83,window:fixture.windows[0]});
+        try {
+            await invoke("set_enabled", {enabled:false});
+            await sleep(500);
+            await native("key_up");
+            assert.equal(await invoke("radial_view"), null);
+            assert.equal((await native("fixture_window_state",{window:launcher})).visible, false);
+        } finally { await native("key_up").catch(()=>{}); }
+        await invoke("set_enabled", {enabled:true});
+        checks.push("pausing cancels a held workspace shortcut without opening its popup");
+
+        await evaluate("window.__workspaceStarts=[];window.addEventListener('warp-workspace-request',event=>{if(event.detail.capturing&&event.detail.captureId)window.__workspaceStarts.push(event.detail.captureId);})");
+        // Ctrl+Alt+Shift+F22 is the fixture's combined sync shortcut. Keep
+        // modifiers down between the two distinct base-key presses.
+        await native("hold_start", {key:0x85,window:fixture.windows[0]});
+        try {
+            await native("key_up", {keys:[0x85]});
+            await native("held_tap", {key:0x85});
+        } finally { await native("key_up").catch(()=>{}); }
+        await wait("!document.querySelector('#workspaces-page').hidden && !document.querySelector('#workspace-library').hidden && document.activeElement?.id === 'saved-browsers-heading'", "double press opens saved-browser sync", 10000);
+        await sleep(500);
+        assert.deepEqual(await evaluate("window.__workspaceStarts"), [], "double press must not also capture a workspace");
+        checks.push("double press selects saved-browser sync without a workspace capture");
+
+        // A repeat while held is not a second press. One completed stroke
+        // should start exactly one workspace capture after the interval.
+        await native("hold_start", {key:0x85,window:fixture.windows[0]});
+        try {
+            await native("repeat", {key:0x85});
+            await sleep(500);
+            assert.deepEqual(await evaluate("window.__workspaceStarts"), []);
+        } finally { await native("key_up").catch(()=>{}); }
+        await wait("window.__workspaceStarts.length === 1", "single press captures the workspace", 10000);
+        await sleep(500);
+        assert.equal(await evaluate("window.__workspaceStarts.length"), 1);
+        checks.push("one sync press, including key repeat, captures the workspace once");
+    }
     if (computerTapOnly) {
         await native("focus",{window:fixture.windows[0]});
         const owned = await until(async()=>(await invoke("get_windows")).find(window=>window.id===String(fixture.windows[0]) && window.pid===fixture.pid),Boolean,"owned tap target",30000);
@@ -366,9 +491,8 @@ try {
             slowBrowser = spawn(browser,[`--user-data-dir=${profile}`,'--no-first-run','--no-default-browser-check','--disable-extensions','--new-window',pathToFileURL(page).href],{windowsHide:true,env:{...process.env,LOCALAPPDATA:local},stdio:'ignore'});
             await until(async()=>(await invoke('get_windows')).find(window=>window.pid===slowBrowser.pid && window.title.includes(marker)),Boolean,'owned browser window',60000);
             const bridge = await invoke('set_bridge_enabled',{enabled:true});
-            const [bridgePort,token] = bridge.pairingCode.split(':');
-            const response = await fetch(`http://127.0.0.1:${bridgePort}/bridge`,{method:'POST',headers:{Origin:'chrome-extension://warp-fixture','Content-Type':'text/plain'},body:JSON.stringify({token,action:'poll',browser:'chromium',clientId:'slow-fixture',windows:[]})});
-            assert.equal((await response.json()).error,undefined);
+            const response = await requestBridge(bridge.pairingCode,{action:'poll',browser:'chromium',clientId:'slow-fixture',windows:[]},'chrome-extension://warp-fixture');
+            assert.equal(response.error,undefined);
         }
         await invoke('set_enabled',{enabled:true});
         const mainWindow = await native('app_window');
@@ -786,7 +910,7 @@ try {
         if (hookErrors.length) throw new AggregateError(hookErrors,"Native hook and popup acceptance failed: " + hookErrors.map(error=>String(error)).join("; "));
         checks.push("one further Win+B hides the popup and opens the main editor");
     }
-    if (quickOnly && !hookOnly && !fastOnly && !positionOnly && !workspaceOnly && !desktopOnly && !reuseOnly && !holdLetterOnly && !holdEditorOnly && !computerTapOnly && !firefoxExtensionOnly && !chromiumOnly && !chooserOnly && !uxOnly) {
+    if (quickOnly && !hookOnly && !fastOnly && !positionOnly && !workspaceOnly && !desktopOnly && !reuseOnly && !holdLetterOnly && !holdEditorOnly && !computerTapOnly && !firefoxExtensionOnly && !chromiumOnly && !chooserOnly && !uxOnly && !gesturesOnly) {
         // The conflict target is another owned window with an explicit
         // selector, so reopening it exercises the displaced app binding.
         const quickConfig = await invoke("get_config");

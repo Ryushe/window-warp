@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Condvar, LazyLock, Mutex, Weak,
+        mpsc, Arc, Condvar, LazyLock, Mutex, Weak,
     },
     time::{Duration, Instant},
 };
@@ -28,6 +28,7 @@ struct Track {
     cancelled: Arc<AtomicBool>,
     hook_press: bool,
     registered_os_state: bool,
+    sync_release: Option<Arc<Mutex<Option<SyncCycle>>>>,
 }
 
 /// One physical key press, captured by the shared hook before dispatch can be
@@ -251,19 +252,266 @@ impl Default for Sessions {
 }
 static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(|| Mutex::new(Sessions::default()));
 
+// A sync gesture is resolved by a single worker in physical event order. The
+// hook queues events immediately, before a busy UI thread can delay them.
+const DOUBLE_PRESS_INTERVAL: Duration = Duration::from_millis(350);
+static SYNC_SENDER: Mutex<Option<mpsc::Sender<SyncEvent<AppHandle>>>> = Mutex::new(None);
+static SYNC_GATE: Mutex<SyncGate> = Mutex::new(SyncGate {
+    epoch: 0,
+    accepting: false,
+});
+
+struct SyncGate {
+    epoch: u64,
+    accepting: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct SyncCycle {
+    shortcut: String,
+    epoch: u64,
+}
+
+enum SyncEvent<T> {
+    Down {
+        app: T,
+        cycle: SyncCycle,
+        at: Instant,
+    },
+    Up {
+        cycle: SyncCycle,
+        at: Instant,
+    },
+    Cancel,
+}
+
+enum SyncPhase {
+    FirstDown,
+    AwaitSecond(Instant),
+    SecondDown,
+}
+
+struct SyncPending<T> {
+    app: T,
+    epoch: u64,
+    phase: SyncPhase,
+}
+
+fn send_sync(event: SyncEvent<AppHandle>) -> Result<(), String> {
+    SYNC_SENDER
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .ok_or("Sync shortcut is unavailable.")?
+        .send(event)
+        .map_err(|_| "Sync shortcut worker stopped.".to_string())
+}
+
+pub(super) fn sync_down(app: &AppHandle, shortcut: &str) -> Result<Option<SyncCycle>, String> {
+    let gate = SYNC_GATE.lock().map_err(|e| e.to_string())?;
+    if !gate.accepting {
+        return Ok(None);
+    }
+    let cycle = SyncCycle {
+        shortcut: shortcut.into(),
+        epoch: gate.epoch,
+    };
+    send_sync(SyncEvent::Down {
+        app: app.clone(),
+        cycle: cycle.clone(),
+        at: Instant::now(),
+    })?;
+    Ok(Some(cycle))
+}
+
+pub(super) fn sync_up(cycle: SyncCycle) {
+    let _ = send_sync(SyncEvent::Up {
+        cycle,
+        at: Instant::now(),
+    });
+}
+
+// The hook and the polling fallback can observe the same release. Send its
+// sync event exactly once, before allowing a subsequent press to be accepted.
+fn finish_registered_release(
+    sync: &Option<Arc<Mutex<Option<SyncCycle>>>>,
+    released: &AtomicBool,
+    send: impl FnOnce(SyncCycle),
+) {
+    if let Some(sync) = sync {
+        if let Ok(mut cycle) = sync.lock() {
+            if let Some(cycle) = cycle.take() {
+                send(cycle);
+            }
+        }
+    }
+    released.store(true, Ordering::SeqCst);
+}
+
+fn cancel_sync() {
+    if let Ok(mut gate) = SYNC_GATE.lock() {
+        gate.accepting = false;
+        gate.epoch = gate.epoch.wrapping_add(1);
+        let _ = send_sync(SyncEvent::Cancel);
+    }
+}
+
+fn dispatch_sync(app: &AppHandle, epoch: u64, action: &str) {
+    // Serializing dispatch with cancellation prevents a timer that was already
+    // due from starting an action after recording or pause has begun.
+    if let Ok(gate) = SYNC_GATE.lock() {
+        if gate.accepting && gate.epoch == epoch {
+            crate::app_actions::dispatch(app, action);
+        }
+    }
+}
+
+fn sync_event<T>(
+    pending: &mut HashMap<String, SyncPending<T>>,
+    event: SyncEvent<T>,
+    dispatch: &mut impl FnMut(&T, u64, &str),
+) {
+    match event {
+        SyncEvent::Cancel => pending.clear(),
+        SyncEvent::Down { app, cycle, at } => {
+            if let Some(old) = pending.get_mut(&cycle.shortcut) {
+                if old.epoch == cycle.epoch {
+                    match old.phase {
+                        SyncPhase::AwaitSecond(deadline) if at <= deadline => {
+                            old.phase = SyncPhase::SecondDown;
+                            return;
+                        }
+                        SyncPhase::AwaitSecond(_) => {
+                            dispatch(&old.app, old.epoch, "update-workspace");
+                        }
+                        SyncPhase::FirstDown | SyncPhase::SecondDown => return,
+                    }
+                }
+            }
+            pending.insert(
+                cycle.shortcut,
+                SyncPending {
+                    app,
+                    epoch: cycle.epoch,
+                    phase: SyncPhase::FirstDown,
+                },
+            );
+        }
+        SyncEvent::Up { cycle, at } => {
+            let Some(old) = pending
+                .get_mut(&cycle.shortcut)
+                .filter(|old| old.epoch == cycle.epoch)
+            else {
+                return;
+            };
+            match old.phase {
+                SyncPhase::FirstDown => {
+                    old.phase = SyncPhase::AwaitSecond(at + DOUBLE_PRESS_INTERVAL)
+                }
+                SyncPhase::SecondDown => {
+                    let old = pending.remove(&cycle.shortcut).unwrap();
+                    dispatch(&old.app, old.epoch, "sync-browser");
+                }
+                SyncPhase::AwaitSecond(_) => {}
+            }
+        }
+    }
+}
+
+fn expire_sync<T>(
+    pending: &mut HashMap<String, SyncPending<T>>,
+    now: Instant,
+    dispatch: &mut impl FnMut(&T, u64, &str),
+) {
+    pending.retain(|_, entry| {
+        if matches!(entry.phase, SyncPhase::AwaitSecond(deadline) if deadline <= now) {
+            dispatch(&entry.app, entry.epoch, "update-workspace");
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn sync_worker(receiver: mpsc::Receiver<SyncEvent<AppHandle>>) {
+    let mut pending: HashMap<String, SyncPending<AppHandle>> = HashMap::new();
+    loop {
+        let deadline = pending
+            .values()
+            .filter_map(|entry| match entry.phase {
+                SyncPhase::AwaitSecond(deadline) => Some(deadline),
+                _ => None,
+            })
+            .min();
+        let event = match deadline {
+            Some(deadline) => {
+                receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            }
+            None => receiver
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        match event {
+            Ok(event) => sync_event(&mut pending, event, &mut dispatch_sync),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        // Process already-queued physical presses before firing a due timer.
+        for event in receiver.try_iter() {
+            sync_event(&mut pending, event, &mut dispatch_sync);
+        }
+        expire_sync(&mut pending, Instant::now(), &mut dispatch_sync);
+    }
+}
+
+fn start_sync_worker() -> Result<(), String> {
+    let mut sender = SYNC_SENDER.lock().map_err(|e| e.to_string())?;
+    if sender.is_none() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("sync-shortcut".into())
+            .spawn(move || sync_worker(rx))
+            .map_err(|e| format!("Cannot start sync shortcut worker: {e}"))?;
+        *sender = Some(tx);
+    }
+    Ok(())
+}
+
 pub fn enable() -> Result<(), String> {
-    SESSIONS.lock().map_err(|e| e.to_string())?.enabled = true;
+    start_sync_worker()?;
+    let mut sessions = SESSIONS.lock().map_err(|e| e.to_string())?;
+    sessions.enabled = true;
+    SYNC_GATE.lock().map_err(|e| e.to_string())?.accepting = true;
     Ok(())
 }
 
 pub fn cancel() -> Result<(), String> {
     let mut sessions = SESSIONS.lock().map_err(|e| e.to_string())?;
     sessions.enabled = false;
+    cancel_sync();
     for (_, track) in sessions.current.drain() {
         track.cancelled.store(true, Ordering::SeqCst);
         track.released.store(true, Ordering::SeqCst);
     }
     Ok(())
+}
+
+pub(super) fn cancel_for_recording() {
+    if let Ok(mut sessions) = SESSIONS.lock() {
+        cancel_sync();
+        for (_, track) in sessions.current.drain() {
+            track.cancelled.store(true, Ordering::SeqCst);
+            track.released.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+pub(super) fn finish_recording() {
+    if let Ok(sessions) = SESSIONS.lock() {
+        if let Ok(mut gate) = SYNC_GATE.lock() {
+            gate.accepting = sessions.enabled;
+        }
+    }
 }
 
 struct Chord {
@@ -348,6 +596,29 @@ impl Chord {
     fn registered_down_with(&self, key_down: impl Fn(u32) -> bool) -> bool {
         !self.super_key && self.down_with(key_down, || false)
     }
+
+    // The low-level hook sees key-up before GetAsyncKeyState reflects that
+    // transition. For the registered non-Super fallback, the base release is
+    // definitive; a left/right modifier release ends the chord unless its
+    // other side remains down. This never consults async state for Super.
+    fn registered_event_releases_with(&self, vk: u32, key_down: impl Fn(u32) -> bool) -> bool {
+        if self.super_key {
+            return false;
+        }
+        if vk == self.key {
+            return true;
+        }
+        let other = match vk {
+            0xA2 if self.ctrl => Some(0xA3),
+            0xA3 if self.ctrl => Some(0xA2),
+            0xA4 if self.alt => Some(0xA5),
+            0xA5 if self.alt => Some(0xA4),
+            0xA0 if self.shift => Some(0xA1),
+            0xA1 if self.shift => Some(0xA0),
+            _ => None,
+        };
+        other.is_some_and(|other| !key_down(other)) || !self.registered_down_with(key_down)
+    }
 }
 
 /// A second press of a chord that is still held is auto-repeat.
@@ -367,6 +638,33 @@ fn blocks_press(
         current.hook_press && Arc::ptr_eq(&current.released, &incoming.released) && still
     } else {
         blocks_repeat(same_chord, still && legacy_chord_down())
+    }
+}
+
+fn finish_prior_registered_sync(
+    sessions: &Sessions,
+    binding: &Binding,
+    incoming: Option<&HookPress>,
+    mut send: impl FnMut(SyncCycle),
+) {
+    if incoming.is_some()
+        || binding.action != "sync-gesture"
+        || super::reserved::is_super(&binding.shortcut)
+    {
+        return;
+    }
+    // global-hotkey registers Windows chords with MOD_NOREPEAT. A second
+    // callback is therefore a new base-key press even when another hook hid
+    // the first key-up and our fallback poll still sees the new key as down.
+    // Complete the old cycle before starting this one, under the session
+    // lock; the shared release slot prevents the poller from emitting twice.
+    for current in sessions.current.values().filter(|track| {
+        !track.hook_press
+            && track.shortcut == binding.shortcut
+            && track.sync_release.is_some()
+            && !track.released.load(Ordering::SeqCst)
+    }) {
+        finish_registered_release(&current.sync_release, &current.released, &mut send);
     }
 }
 
@@ -403,6 +701,9 @@ pub(super) fn press_with_hook(
     settings: &Settings,
     hook_dispatch: Option<HookPress>,
 ) -> Result<(), String> {
+    if super::reserved::capturing() {
+        return Ok(());
+    }
     let hook_press = hook_dispatch.as_ref();
     if hook_press.is_some_and(HookPress::is_cancelled) {
         return Ok(());
@@ -435,16 +736,31 @@ pub(super) fn press_with_hook(
     if !sessions.enabled || hook_press.is_some_and(HookPress::is_cancelled) {
         return Ok(());
     }
+    finish_prior_registered_sync(&sessions, binding, hook_press, sync_up);
     for current in sessions.current.values() {
         let same = current.shortcut == binding.shortcut;
         if blocks_press(current, same, hook_press, legacy_down) {
             return Ok(());
         }
     }
+    // Super chords queue their physical events in the hook itself. Registered
+    // non-Super chords share this existing release tracker.
+    let sync = if binding.action == "sync-gesture" {
+        let Some(sync) = sync_down(app, &binding.shortcut)? else {
+            return Ok(());
+        };
+        Some(sync)
+    } else {
+        None
+    };
     // A required key was already released before this reached the worker.
     // That is a tap. Do not arm a hold.
     if released_before_dispatch(hook_press, legacy_down) {
         drop(sessions);
+        if let Some(sync) = sync {
+            sync_up(sync);
+            return Ok(());
+        }
         if let Some(dispatch) = hook_dispatch {
             let (app, binding, settings) = (app.clone(), binding.clone(), settings.clone());
             return std::thread::Builder::new()
@@ -454,18 +770,27 @@ pub(super) fn press_with_hook(
                     if let Some(ticket) = ticket.as_ref() {
                         ticket.wait_previous();
                     }
-                    if let Some(Err(message)) =
-                        run_unless_cancelled(&dispatch.cancelled, || unsafe {
-                            super::execute_hook_pull(&binding, &settings)
-                        })
-                    {
+                    if let Some(Err(message)) = run_unless_cancelled(&dispatch.cancelled, || {
+                        if binding.action == "open-workspaces" {
+                            crate::workspace_launcher::show(&app)
+                        } else {
+                            unsafe { super::execute_hook_pull(&binding, &settings) }
+                        }
+                    }) {
                         let _ = app.emit("warp-error", message);
+                        if binding.action == "open-workspaces" {
+                            crate::show(&app);
+                        }
                     }
                 })
                 .map(|_| ())
                 .map_err(|error| format!("Cannot start app shortcut tap: {error}"));
         }
-        return unsafe { super::execute(binding, settings) };
+        return if binding.action == "open-workspaces" {
+            crate::workspace_launcher::show(app)
+        } else {
+            unsafe { super::execute(binding, settings) }
+        };
     }
     sessions.sequence = sessions.sequence.wrapping_add(1);
     let id = sessions.sequence;
@@ -479,6 +804,7 @@ pub(super) fn press_with_hook(
         || Arc::new(AtomicBool::new(false)),
         |press| press.cancelled.clone(),
     );
+    let sync_release = sync.map(|cycle| Arc::new(Mutex::new(Some(cycle))));
     sessions.current.insert(
         id,
         Track {
@@ -487,6 +813,7 @@ pub(super) fn press_with_hook(
             cancelled: cancelled.clone(),
             hook_press: tracked_by_hook,
             registered_os_state,
+            sync_release: sync_release.clone(),
         },
     );
     let (app, binding, settings) = (app.clone(), binding.clone(), settings.clone());
@@ -494,9 +821,13 @@ pub(super) fn press_with_hook(
         .name("app-shortcut-hold".into())
         .spawn(move || {
             let hook_press = hook_dispatch;
-            let mut timing = Press::new(settings.hold_delay_ms, settings.hold_tile_enabled);
+            let workspace = binding.action == "open-workspaces";
+            let mut timing = Press::new(
+                settings.hold_delay_ms,
+                workspace || settings.hold_tile_enabled,
+            );
             let mut held = false;
-            let mut picker: Option<crate::radial::Picker> = None;
+            let mut picker: Option<HeldPicker> = None;
             loop {
                 if cancelled.load(Ordering::SeqCst) {
                     let _ = picker.take();
@@ -508,12 +839,20 @@ pub(super) fn press_with_hook(
                     chord.down()
                 };
                 if released.load(Ordering::SeqCst) || (!tracked_by_hook && !down) {
-                    if !released.load(Ordering::SeqCst) {
+                    if sync_release.is_some() {
+                        finish_registered_release(&sync_release, &released, sync_up);
+                    } else if !released.load(Ordering::SeqCst) {
                         released.store(true, Ordering::SeqCst);
                     }
                     let ticket = hook_press.as_ref().and_then(HookPress::take_release_action);
                     if let Some(ticket) = ticket.as_ref() {
                         ticket.wait_previous();
+                    }
+                    if sync_release.is_some() {
+                        if let Ok(mut sessions) = SESSIONS.lock() {
+                            sessions.current.remove(&id);
+                        }
+                        break;
                     }
                     finish(
                         &app,
@@ -526,6 +865,10 @@ pub(super) fn press_with_hook(
                         &cancelled,
                     );
                     break;
+                }
+                if binding.action == "sync-gesture" {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
                 }
                 if !held {
                     if let Some(Action::Hold) = timing.advance(started.elapsed(), true) {
@@ -553,13 +896,40 @@ pub(super) fn press_with_hook(
                         // could not open until after release has no selection
                         // to apply, so do not display it late or run a tap.
                         if !can_run_committed_hold(
-                            settings.hold_mode == "radial",
+                            workspace || settings.hold_mode == "radial",
                             &cancelled,
                             &released,
                         ) {
                             continue;
                         }
-                        if settings.hold_mode == "radial" {
+                        if workspace {
+                            match run_unless_cancelled(&cancelled, || {
+                                crate::workspace_launcher::Radial::open(
+                                    &app,
+                                    crate::radial::Point {
+                                        x: point.x,
+                                        y: point.y,
+                                    },
+                                )
+                            }) {
+                                None => break,
+                                Some(Ok(Some(opened))) => {
+                                    // Loading favorites and mapping the window can
+                                    // take longer than the remaining hold. Never
+                                    // select from a radial that opened too late.
+                                    if !cancelled.load(Ordering::SeqCst)
+                                        && !released.load(Ordering::SeqCst)
+                                    {
+                                        picker = Some(HeldPicker::Workspace(opened));
+                                    }
+                                }
+                                Some(Ok(None)) => picker = Some(HeldPicker::NoFavorites),
+                                Some(Err(message)) => {
+                                    let _ = app.emit("warp-error", message);
+                                    crate::show(&app);
+                                }
+                            }
+                        } else if settings.hold_mode == "radial" {
                             match run_unless_cancelled(&cancelled, || {
                                 crate::radial::Picker::open(
                                     &app,
@@ -571,7 +941,7 @@ pub(super) fn press_with_hook(
                                 )
                             }) {
                                 None => break,
-                                Some(Ok(Some(opened))) => picker = Some(opened),
+                                Some(Ok(Some(opened))) => picker = Some(HeldPicker::App(opened)),
                                 Some(Ok(None)) => {
                                     if let Some(Err(message)) =
                                         run_unless_cancelled(&cancelled, || unsafe {
@@ -595,9 +965,21 @@ pub(super) fn press_with_hook(
                     }
                 } else if let Some(active) = picker.as_ref() {
                     let escape = super::reserved::vk_down(0x1B);
-                    match active.update() {
+                    let update = match active {
+                        HeldPicker::App(active) => active.update(),
+                        HeldPicker::Workspace(active) => active.update(),
+                        HeldPicker::NoFavorites => Ok(true),
+                    };
+                    match update {
                         Ok(true) if !escape => {}
-                        _ => picker = None,
+                        Ok(_) => picker = None,
+                        Err(message) => {
+                            let _ = app.emit("warp-error", message);
+                            if workspace {
+                                crate::show(&app);
+                            }
+                            picker = None;
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -610,13 +992,19 @@ pub(super) fn press_with_hook(
     Ok(())
 }
 
+enum HeldPicker {
+    App(crate::radial::Picker),
+    Workspace(crate::workspace_launcher::Radial),
+    NoFavorites,
+}
+
 fn finish(
     app: &AppHandle,
     id: u64,
     binding: &Binding,
     settings: &Settings,
     held: bool,
-    picker: Option<crate::radial::Picker>,
+    picker: Option<HeldPicker>,
     tracked_by_hook: bool,
     cancelled: &AtomicBool,
 ) {
@@ -625,16 +1013,24 @@ fn finish(
     }
     if held {
         if let Some(picker) = picker {
-            if let Some(Err(message)) =
-                run_unless_cancelled(cancelled, || picker.release(binding, settings))
-            {
+            let result = run_unless_cancelled(cancelled, || match picker {
+                HeldPicker::App(picker) => picker.release(binding, settings),
+                HeldPicker::Workspace(picker) => picker.release(),
+                HeldPicker::NoFavorites => crate::workspace_launcher::show(app),
+            });
+            if let Some(Err(message)) = result {
                 let _ = app.emit("warp-error", message);
+                if binding.action == "open-workspaces" {
+                    crate::show(app);
+                }
             }
         }
         return;
     }
     let result = run_unless_cancelled(cancelled, || {
-        if tracked_by_hook {
+        if binding.action == "open-workspaces" {
+            crate::workspace_launcher::show(app)
+        } else if tracked_by_hook {
             unsafe { super::execute_hook_pull(binding, settings) }
         } else {
             unsafe { super::execute(binding, settings) }
@@ -642,11 +1038,14 @@ fn finish(
     });
     if let Some(Err(message)) = result {
         let _ = app.emit("warp-error", message);
+        if binding.action == "open-workspaces" {
+            crate::show(app);
+        }
     }
 }
 
 /// The hook calls this on every key-up, after it has forgotten that key.
-pub(super) fn note_release() {
+pub(super) fn note_release(vk: u32) {
     let Some(tracks) = SESSIONS.lock().ok().map(|sessions| {
         sessions
             .current
@@ -657,21 +1056,24 @@ pub(super) fn note_release() {
                     track.shortcut.clone(),
                     track.registered_os_state,
                     track.released.clone(),
+                    track.sync_release.clone(),
                 )
             })
             .collect::<Vec<_>>()
     }) else {
         return;
     };
-    for (shortcut, registered_os_state, released) in tracks {
+    for (shortcut, registered_os_state, released, sync_release) in tracks {
         if Chord::parse(&shortcut).is_ok_and(|chord| {
             if registered_os_state {
-                !chord.registered_down()
+                chord.registered_event_releases_with(vk, |key| unsafe {
+                    GetAsyncKeyState(key as i32) < 0
+                })
             } else {
                 !chord.down()
             }
         }) {
-            released.store(true, Ordering::SeqCst);
+            finish_registered_release(&sync_release, &released, sync_up);
         }
     }
 }
@@ -679,6 +1081,358 @@ pub(super) fn note_release() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sync_cycle(shortcut: &str, epoch: u64) -> SyncCycle {
+        SyncCycle {
+            shortcut: shortcut.into(),
+            epoch,
+        }
+    }
+
+    #[test]
+    fn registered_sync_second_callback_finishes_unobserved_previous_release() {
+        let start = Instant::now();
+        let cycle = sync_cycle("Ctrl+Alt+Shift+F22", 1);
+        let released = Arc::new(AtomicBool::new(false));
+        let shared = Some(Arc::new(Mutex::new(Some(cycle.clone()))));
+        let mut sessions = Sessions::default();
+        sessions.current.insert(
+            1,
+            Track {
+                shortcut: cycle.shortcut.clone(),
+                released: released.clone(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                hook_press: false,
+                registered_os_state: true,
+                sync_release: shared.clone(),
+            },
+        );
+        let first = &sessions.current[&1];
+        assert!(
+            blocks_press(first, true, None, || true),
+            "without the fix the next callback is mistaken for a repeat"
+        );
+        let mut binding = crate::config::Config::default().bindings[0].clone();
+        binding.action = "sync-gesture".into();
+        binding.shortcut = cycle.shortcut.clone();
+        let mut pending = HashMap::new();
+        let actions = std::cell::RefCell::new(Vec::new());
+        let mut dispatch =
+            |_: &(), _: u64, action: &str| actions.borrow_mut().push(action.to_string());
+        sync_event(
+            &mut pending,
+            SyncEvent::Down {
+                app: (),
+                cycle: cycle.clone(),
+                at: start,
+            },
+            &mut dispatch,
+        );
+        // No hook key-up and no polling tick occur before the next callback.
+        finish_prior_registered_sync(&sessions, &binding, None, |cycle| {
+            sync_event(
+                &mut pending,
+                SyncEvent::Up {
+                    cycle,
+                    at: start + Duration::from_millis(5),
+                },
+                &mut dispatch,
+            );
+        });
+        assert!(released.load(Ordering::SeqCst));
+        assert!(!blocks_press(first, true, None, || true));
+        sync_event(
+            &mut pending,
+            SyncEvent::Down {
+                app: (),
+                cycle: cycle.clone(),
+                at: start + Duration::from_millis(10),
+            },
+            &mut dispatch,
+        );
+        // The delayed old poller cannot deliver an extra key-up for the new press.
+        finish_registered_release(&shared, &released, |_| {
+            panic!("the old release was already delivered")
+        });
+        sync_event(
+            &mut pending,
+            SyncEvent::Up {
+                cycle,
+                at: start + Duration::from_millis(15),
+            },
+            &mut dispatch,
+        );
+        expire_sync(&mut pending, start + Duration::from_secs(1), &mut dispatch);
+        assert_eq!(*actions.borrow(), ["sync-browser"]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn registered_sync_callback_leaves_hook_and_unrelated_tracks_alone() {
+        let mut binding = crate::config::Config::default().bindings[0].clone();
+        binding.action = "sync-gesture".into();
+        binding.shortcut = "Ctrl+Alt+Shift+F22".into();
+        let make = |shortcut: &str, hook_press: bool, sync: bool| Track {
+            shortcut: shortcut.into(),
+            released: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            hook_press,
+            registered_os_state: false,
+            sync_release: sync.then(|| Arc::new(Mutex::new(Some(sync_cycle(shortcut, 1))))),
+        };
+        let mut sessions = Sessions::default();
+        sessions
+            .current
+            .insert(1, make(&binding.shortcut, true, true));
+        sessions
+            .current
+            .insert(2, make(&binding.shortcut, false, false));
+        sessions
+            .current
+            .insert(3, make("Ctrl+Alt+Shift+F21", false, true));
+        let sent = std::cell::Cell::new(0);
+        finish_prior_registered_sync(&sessions, &binding, None, |_| sent.set(sent.get() + 1));
+        assert_eq!(sent.get(), 0);
+        assert!(sessions
+            .current
+            .values()
+            .all(|track| !track.released.load(Ordering::SeqCst)));
+
+        sessions
+            .current
+            .insert(4, make(&binding.shortcut, false, true));
+        let hook = HookPress::new(Arc::new(ActionSequencer::default()));
+        finish_prior_registered_sync(&sessions, &binding, Some(&hook), |_| {
+            sent.set(sent.get() + 1)
+        });
+        assert!(!sessions.current[&4].released.load(Ordering::SeqCst));
+        binding.action = "pull-app".into();
+        finish_prior_registered_sync(&sessions, &binding, None, |_| sent.set(sent.get() + 1));
+        assert!(!sessions.current[&4].released.load(Ordering::SeqCst));
+        binding.action = "sync-gesture".into();
+        binding.shortcut = "Super+F22".into();
+        sessions
+            .current
+            .insert(5, make(&binding.shortcut, false, true));
+        finish_prior_registered_sync(&sessions, &binding, None, |_| sent.set(sent.get() + 1));
+        assert!(!sessions.current[&5].released.load(Ordering::SeqCst));
+        assert_eq!(sent.get(), 0);
+    }
+
+    #[test]
+    fn registered_hook_release_precedes_a_second_press_under_25ms() {
+        let start = Instant::now();
+        let cycle = sync_cycle("Ctrl+Alt+Shift+F22", 1);
+        let mut pending = HashMap::new();
+        let actions = std::cell::RefCell::new(Vec::new());
+        let mut dispatch =
+            |_: &(), _: u64, action: &str| actions.borrow_mut().push(action.to_string());
+        sync_event(
+            &mut pending,
+            SyncEvent::Down {
+                app: (),
+                cycle: cycle.clone(),
+                at: start,
+            },
+            &mut dispatch,
+        );
+        let sync = Some(Arc::new(Mutex::new(Some(cycle.clone()))));
+        let released = AtomicBool::new(false);
+        finish_registered_release(&sync, &released, |cycle| {
+            sync_event(
+                &mut pending,
+                SyncEvent::Up {
+                    cycle,
+                    at: start + Duration::from_millis(5),
+                },
+                &mut dispatch,
+            );
+        });
+        assert!(released.load(Ordering::SeqCst));
+        sync_event(
+            &mut pending,
+            SyncEvent::Down {
+                app: (),
+                cycle: cycle.clone(),
+                at: start + Duration::from_millis(10),
+            },
+            &mut dispatch,
+        );
+        // A racing fallback must not send the first release a second time.
+        finish_registered_release(&sync, &released, |_| {
+            panic!("release was already delivered")
+        });
+        sync_event(
+            &mut pending,
+            SyncEvent::Up {
+                cycle,
+                at: start + Duration::from_millis(15),
+            },
+            &mut dispatch,
+        );
+        expire_sync(&mut pending, start + Duration::from_secs(1), &mut dispatch);
+        assert_eq!(*actions.borrow(), ["sync-browser"]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn registered_hook_recognizes_key_up_before_async_state_changes() {
+        let chord = Chord::parse("Ctrl+Alt+Shift+F22").unwrap();
+        // At the hook callback the async state can still report the released
+        // key as down. The base key-up nonetheless ends this physical press.
+        assert!(chord.registered_event_releases_with(0x85, |_| true));
+        assert!(!chord.registered_event_releases_with(0x41, |_| true));
+        assert!(!chord.registered_event_releases_with(0xA2, |_| true));
+        assert!(chord.registered_event_releases_with(0xA2, |key| key != 0xA3));
+        let super_chord = Chord::parse("Super+F22").unwrap();
+        assert!(!super_chord
+            .registered_event_releases_with(0x85, |_| panic!("Super must not query async state")));
+    }
+
+    #[test]
+    fn sync_single_waits_from_release_and_ignores_repeat() {
+        let start = Instant::now();
+        let cycle = sync_cycle("Super+Y", 1);
+        let mut pending = HashMap::new();
+        let actions = std::cell::RefCell::new(Vec::new());
+        let mut dispatch =
+            |_: &(), _: u64, action: &str| actions.borrow_mut().push(action.to_string());
+        sync_event(
+            &mut pending,
+            SyncEvent::Down {
+                app: (),
+                cycle: cycle.clone(),
+                at: start,
+            },
+            &mut dispatch,
+        );
+        sync_event(
+            &mut pending,
+            SyncEvent::Down {
+                app: (),
+                cycle: cycle.clone(),
+                at: start + Duration::from_millis(100),
+            },
+            &mut dispatch,
+        );
+        sync_event(
+            &mut pending,
+            SyncEvent::Up {
+                cycle,
+                at: start + Duration::from_millis(200),
+            },
+            &mut dispatch,
+        );
+        expire_sync(
+            &mut pending,
+            start + Duration::from_millis(549),
+            &mut dispatch,
+        );
+        assert!(actions.borrow().is_empty());
+        expire_sync(
+            &mut pending,
+            start + Duration::from_millis(550),
+            &mut dispatch,
+        );
+        assert_eq!(*actions.borrow(), ["update-workspace"]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn sync_double_begun_at_deadline_waits_for_second_release() {
+        let start = Instant::now();
+        let cycle = sync_cycle("Super+Y", 1);
+        let mut pending = HashMap::new();
+        let actions = std::cell::RefCell::new(Vec::new());
+        let mut dispatch =
+            |_: &(), _: u64, action: &str| actions.borrow_mut().push(action.to_string());
+        sync_event(
+            &mut pending,
+            SyncEvent::Down {
+                app: (),
+                cycle: cycle.clone(),
+                at: start,
+            },
+            &mut dispatch,
+        );
+        sync_event(
+            &mut pending,
+            SyncEvent::Up {
+                cycle: cycle.clone(),
+                at: start + Duration::from_millis(50),
+            },
+            &mut dispatch,
+        );
+        sync_event(
+            &mut pending,
+            SyncEvent::Down {
+                app: (),
+                cycle: cycle.clone(),
+                at: start + Duration::from_millis(400),
+            },
+            &mut dispatch,
+        );
+        expire_sync(&mut pending, start + Duration::from_secs(2), &mut dispatch);
+        assert!(actions.borrow().is_empty());
+        sync_event(
+            &mut pending,
+            SyncEvent::Up {
+                cycle,
+                at: start + Duration::from_secs(3),
+            },
+            &mut dispatch,
+        );
+        assert_eq!(*actions.borrow(), ["sync-browser"]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn sync_late_second_press_starts_new_single_and_cancel_clears_it() {
+        let start = Instant::now();
+        let cycle = sync_cycle("Super+Y", 1);
+        let mut pending = HashMap::new();
+        let actions = std::cell::RefCell::new(Vec::new());
+        let mut dispatch =
+            |_: &(), _: u64, action: &str| actions.borrow_mut().push(action.to_string());
+        sync_event(
+            &mut pending,
+            SyncEvent::Down {
+                app: (),
+                cycle: cycle.clone(),
+                at: start,
+            },
+            &mut dispatch,
+        );
+        sync_event(
+            &mut pending,
+            SyncEvent::Up {
+                cycle: cycle.clone(),
+                at: start,
+            },
+            &mut dispatch,
+        );
+        sync_event(
+            &mut pending,
+            SyncEvent::Down {
+                app: (),
+                cycle: cycle.clone(),
+                at: start + Duration::from_millis(351),
+            },
+            &mut dispatch,
+        );
+        sync_event(
+            &mut pending,
+            SyncEvent::Up {
+                cycle,
+                at: start + Duration::from_millis(400),
+            },
+            &mut dispatch,
+        );
+        sync_event(&mut pending, SyncEvent::Cancel, &mut dispatch);
+        expire_sync(&mut pending, start + Duration::from_secs(2), &mut dispatch);
+        assert_eq!(*actions.borrow(), ["update-workspace"]);
+        assert!(pending.is_empty());
+    }
 
     #[test]
     fn chord_observes_required_modifiers_and_supported_key_codes() {
@@ -720,6 +1474,7 @@ mod tests {
             cancelled: first.cancelled.clone(),
             hook_press: true,
             registered_os_state: false,
+            sync_release: None,
         };
         assert!(!blocks_press(&previous, true, Some(&second), || true));
         second.release();
@@ -737,6 +1492,7 @@ mod tests {
             cancelled: press.cancelled.clone(),
             hook_press: true,
             registered_os_state: false,
+            sync_release: None,
         };
         assert!(blocks_press(&current, true, Some(&press), || false));
         assert!(!blocks_press(&current, true, Some(&other), || true));

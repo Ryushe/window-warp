@@ -978,6 +978,9 @@ pub fn super_key_down() -> bool {
     // The hook's own key state. GetAsyncKeyState stays up after a swallowed Win.
     reserved::super_down()
 }
+pub fn super_key_recently_released() -> bool {
+    reserved::super_recently_released()
+}
 pub fn capture_active() -> bool {
     reserved::capturing()
 }
@@ -1533,14 +1536,37 @@ pub fn retile_window(
 }
 
 pub(super) fn run_binding(app: &AppHandle, binding: &Binding, settings: &Settings) {
-    if crate::app_actions::is_control(&binding.action) {
-        crate::app_actions::dispatch(app, &binding.action);
-    } else if binding.action == "pull-app" {
+    if matches!(
+        binding.action.as_str(),
+        "pull-app" | "open-workspaces" | "sync-gesture"
+    ) {
         if let Err(message) = gestures::press(app, binding, settings) {
             let _ = app.emit("warp-error", message);
+            if binding.action == "open-workspaces" {
+                crate::show(app);
+            }
         }
+    } else if crate::app_actions::is_control(&binding.action) {
+        crate::app_actions::dispatch(app, &binding.action);
     } else if let Err(message) = unsafe { execute(binding, settings) } {
         let _ = app.emit("warp-error", message);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutRoute {
+    Hook,
+    Registered,
+    HookAndRegistered,
+}
+
+fn shortcut_route(binding: &Binding) -> ShortcutRoute {
+    if reserved::is_super(&binding.shortcut) {
+        ShortcutRoute::Hook
+    } else if binding.action == "sync-gesture" {
+        ShortcutRoute::HookAndRegistered
+    } else {
+        ShortcutRoute::Registered
     }
 }
 
@@ -1599,11 +1625,20 @@ pub fn enable(app: &AppHandle, config: &Config) -> Result<(), String> {
         }
     }
     for (binding, shortcut) in bindings {
-        if reserved::is_super(&binding.shortcut) {
+        let route = shortcut_route(&binding);
+        // Non-Super sync keeps RegisterHotKey as a fallback if another hook
+        // prevents observation. If our hook sees the chord, it consumes the
+        // base key before Windows can queue a duplicate WM_HOTKEY.
+        if matches!(
+            route,
+            ShortcutRoute::Hook | ShortcutRoute::HookAndRegistered
+        ) {
             hooked.push(reserved::Armed {
                 settings: config.settings.clone(),
-                binding,
+                binding: binding.clone(),
             });
+        }
+        if route == ShortcutRoute::Hook {
             continue;
         }
         let key = binding.shortcut.clone();
@@ -1634,13 +1669,20 @@ pub fn enable(app: &AppHandle, config: &Config) -> Result<(), String> {
     }
     drop(installed);
     reserved::stop_recording();
-    if let Err(error) = reserved::set_active(app.clone(), hooked) {
+    if let Err(error) = gestures::enable() {
         let mut installed = ACTION_SHORTCUTS.lock().map_err(|e| e.to_string())?;
         let keys = installed.clone();
         let _ = unregister_tracked(app, &mut installed, &keys);
         return Err(error);
     }
-    gestures::enable()
+    if let Err(error) = reserved::set_active(app.clone(), hooked) {
+        let _ = gestures::cancel();
+        let mut installed = ACTION_SHORTCUTS.lock().map_err(|e| e.to_string())?;
+        let keys = installed.clone();
+        let _ = unregister_tracked(app, &mut installed, &keys);
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn disable(app: &AppHandle) -> Result<(), String> {
@@ -1680,6 +1722,20 @@ pub fn shutdown(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn non_super_sync_uses_hook_and_retains_registered_fallback() {
+        use super::{shortcut_route, ShortcutRoute};
+        let mut binding = crate::config::Config::default().bindings[0].clone();
+        binding.action = "sync-gesture".into();
+        binding.shortcut = "Ctrl+Alt+Shift+F22".into();
+        assert_eq!(shortcut_route(&binding), ShortcutRoute::HookAndRegistered);
+        binding.shortcut = "Super+Y".into();
+        assert_eq!(shortcut_route(&binding), ShortcutRoute::Hook);
+        binding.action = "pull-app".into();
+        binding.shortcut = "Ctrl+Alt+Shift+F22".into();
+        assert_eq!(shortcut_route(&binding), ShortcutRoute::Registered);
+    }
+
     #[test]
     fn moves_only_its_own_window_back_to_the_current_virtual_desktop() {
         use super::*;

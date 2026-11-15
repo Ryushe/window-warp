@@ -123,13 +123,126 @@ fn selection(point: Point, bounds: Rect, count: usize) -> Option<usize> {
     let angle = (dy.atan2(dx).to_degrees() + 450.0 + step / 2.0).rem_euclid(360.0);
     Some((angle / step).floor() as usize % count)
 }
+fn selection_after_move(
+    point: Point,
+    origin: Option<Point>,
+    bounds: Rect,
+    count: usize,
+) -> Option<usize> {
+    if origin.is_some_and(|origin| {
+        (f64::from(point.x) - f64::from(origin.x)).hypot(f64::from(point.y) - f64::from(origin.y))
+            < 10.0
+    }) {
+        return None;
+    }
+    selection(point, bounds, count)
+}
 
-pub struct Picker {
+/// The common radial view owns its selection and hides only its own window.
+struct PickerView {
     app: AppHandle,
     id: String,
+    bounds: Rect,
+    count: usize,
+    movement_origin: Option<Point>,
+}
+impl PickerView {
+    fn open(
+        app: &AppHandle,
+        labels: Vec<String>,
+        point: Point,
+        require_move: bool,
+    ) -> Result<Self, String> {
+        let bounds = bounds(point, crate::platform::pointer_area(app, point)?);
+        let id = uuid::Uuid::new_v4().to_string();
+        let view = View {
+            id: id.clone(),
+            labels,
+            selected: None,
+            cancelled: false,
+        };
+        let picker = Self {
+            app: app.clone(),
+            id,
+            bounds,
+            count: view.labels.len(),
+            movement_origin: require_move.then_some(point),
+        };
+        *VIEW.lock().map_err(|e| e.to_string())? = Some(view.clone());
+        let window = app
+            .get_webview_window("radial")
+            .ok_or("The window picker is unavailable.")?;
+        window
+            .emit("radial-view", &view)
+            .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "linux")]
+        FOCUSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        crate::platform::show_radial(app, bounds)?;
+        Ok(picker)
+    }
+    fn update(&self) -> Result<bool, String> {
+        if !VIEW
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .is_some_and(|v| v.id == self.id && !v.cancelled)
+        {
+            return Ok(false);
+        }
+        let point = crate::platform::pointer(&self.app)?;
+        let selected = selection_after_move(point, self.movement_origin, self.bounds, self.count);
+        let update = {
+            let mut view = VIEW.lock().map_err(|e| e.to_string())?;
+            let Some(view) = view.as_mut().filter(|v| v.id == self.id && !v.cancelled) else {
+                return Ok(false);
+            };
+            if view.selected == selected {
+                None
+            } else {
+                view.selected = selected;
+                Some(view.clone())
+            }
+        };
+        if let Some(view) = update {
+            self.app
+                .emit_to("radial", "radial-view", view)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(true)
+    }
+    fn selected(&self) -> Result<Option<usize>, String> {
+        Ok(VIEW
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .filter(|v| v.id == self.id && !v.cancelled)
+            .and_then(|v| v.selected))
+    }
+}
+impl Drop for PickerView {
+    fn drop(&mut self) {
+        let owned = if let Ok(mut view) = VIEW.lock() {
+            if view.as_ref().is_some_and(|v| v.id == self.id) {
+                *view = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if owned {
+            if let Some(window) = self.app.get_webview_window("radial") {
+                let _ = window.hide();
+            }
+        }
+    }
+}
+
+pub struct Picker {
+    view: PickerView,
     windows: Vec<WindowInfo>,
     previous: Option<WindowInfo>,
-    bounds: Rect,
 }
 impl Picker {
     #[cfg(target_os = "windows")]
@@ -166,82 +279,28 @@ impl Picker {
         if windows.is_empty() {
             return Ok(None);
         }
-        let bounds = bounds(point, crate::platform::pointer_area(app, point)?);
-        let id = uuid::Uuid::new_v4().to_string();
-        let view = View {
-            id: id.clone(),
-            labels: labels(&windows, binding),
-            selected: None,
-            cancelled: false,
-        };
-        *VIEW.lock().map_err(|e| e.to_string())? = Some(view.clone());
-        let picker = Self {
-            app: app.clone(),
-            id,
+        let view = PickerView::open(app, labels(&windows, binding), point, false)?;
+        Ok(Some(Self {
+            view,
             windows,
             previous,
-            bounds,
-        };
-        let window = app
-            .get_webview_window("radial")
-            .ok_or("The window picker is unavailable.")?;
-        window
-            .emit("radial-view", &view)
-            .map_err(|e| e.to_string())?;
-        #[cfg(target_os = "linux")]
-        FOCUSED.store(false, std::sync::atomic::Ordering::SeqCst);
-        crate::platform::show_radial(app, bounds)?;
-        Ok(Some(picker))
+        }))
     }
     /// Called only while a held radial gesture exists; there is no idle polling.
     pub fn update(&self) -> Result<bool, String> {
-        if !self.live()? {
-            return Ok(false);
-        }
-        let point = crate::platform::pointer(&self.app)?;
-        let selected = selection(point, self.bounds, self.windows.len());
-        let update = {
-            let mut view = VIEW.lock().map_err(|e| e.to_string())?;
-            let Some(view) = view.as_mut().filter(|v| v.id == self.id && !v.cancelled) else {
-                return Ok(false);
-            };
-            if view.selected == selected {
-                None
-            } else {
-                view.selected = selected;
-                Some(view.clone())
-            }
-        };
-        if let Some(view) = update {
-            self.app
-                .emit_to("radial", "radial-view", view)
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(true)
-    }
-    fn live(&self) -> Result<bool, String> {
-        Ok(VIEW
-            .lock()
-            .map_err(|e| e.to_string())?
-            .as_ref()
-            .is_some_and(|v| v.id == self.id && !v.cancelled))
+        self.view.update()
     }
     pub fn release(self, binding: &Binding, settings: &Settings) -> Result<(), String> {
         // A failed refresh must not skip the choice or leave the menu up.
         // Drop still hides the window.
         let _ = self.update();
-        let selected = VIEW
-            .lock()
-            .map_err(|e| e.to_string())?
-            .as_ref()
-            .filter(|v| v.id == self.id && !v.cancelled)
-            .and_then(|v| v.selected);
+        let selected = self.view.selected()?;
         // Focus the chosen window while this process still owns the foreground.
         // Hiding first can return focus to another process and make Windows deny
         // the subsequent activation. Drop closes the picker on success or error.
         if let Some(index) = selected {
             crate::platform::pull_selected(
-                &self.app,
+                &self.view.app,
                 binding,
                 settings,
                 &self.windows[index],
@@ -250,27 +309,40 @@ impl Picker {
         }
         Ok(())
     }
-    fn hide(&self) {
-        let owned = if let Ok(mut view) = VIEW.lock() {
-            if view.as_ref().is_some_and(|v| v.id == self.id) {
-                *view = None;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if owned {
-            if let Some(window) = self.app.get_webview_window("radial") {
-                let _ = window.hide();
-            }
-        }
-    }
 }
-impl Drop for Picker {
-    fn drop(&mut self) {
-        self.hide();
+
+pub struct WorkspacePicker {
+    view: PickerView,
+    ids: Vec<String>,
+}
+impl WorkspacePicker {
+    pub fn open(app: &AppHandle, point: Point) -> Result<Option<Self>, String> {
+        let favorites = crate::workspace_launcher::favorite_workspaces(app)?;
+        if favorites.is_empty() {
+            return Ok(None);
+        }
+        let labels = favorites
+            .iter()
+            .map(|workspace| workspace.name.clone())
+            .collect();
+        let ids = favorites
+            .into_iter()
+            .map(|workspace| workspace.id)
+            .collect();
+        Ok(Some(Self {
+            view: PickerView::open(app, labels, point, true)?,
+            ids,
+        }))
+    }
+    pub fn update(&self) -> Result<bool, String> {
+        self.view.update()
+    }
+    pub fn release(self) -> Result<(), String> {
+        let _ = self.update();
+        if let Some(id) = self.view.selected()?.and_then(|index| self.ids.get(index)) {
+            crate::workspace_launcher::show_selected(&self.view.app, id.clone())?;
+        }
+        Ok(())
     }
 }
 
@@ -301,6 +373,41 @@ mod tests {
         assert_eq!(selection(p(0, 100), b, 8), Some(4));
         assert_eq!(selection(p(-100, 0), b, 8), Some(6));
         assert_eq!(selection(p(-1000, 0), b, 1), Some(0));
+    }
+    #[test]
+    fn workspace_radial_requires_movement_even_when_clamped_at_an_edge() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        for origin in [Point { x: 0, y: 0 }, Point { x: 1279, y: 719 }] {
+            let menu = bounds(origin, area);
+            assert_eq!(selection_after_move(origin, Some(origin), menu, 8), None);
+            assert_eq!(
+                selection_after_move(
+                    Point {
+                        x: origin.x + 5,
+                        y: origin.y
+                    },
+                    Some(origin),
+                    menu,
+                    8
+                ),
+                None
+            );
+            assert!(selection_after_move(
+                Point {
+                    x: origin.x + 15,
+                    y: origin.y
+                },
+                Some(origin),
+                menu,
+                8
+            )
+            .is_some());
+        }
     }
     #[test]
     fn title_order_numeric_identity_duplicates_and_limit() {

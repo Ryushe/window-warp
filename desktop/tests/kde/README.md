@@ -41,6 +41,16 @@ dbus-run-session -- bash tests/kde/nested.sh "$PWD" --quick-gui \
   /absolute/path/to/window-warp /absolute/path/to/WebKitWebDriver ./quick-results
 ```
 
+For the workspace opener and combined sync shortcut, use the dedicated native
+fixture. It creates a private workspace and window, tests tap and hold, favorite
+selection, off-center radial placement on two outputs, both sync gestures, and
+pause and recording cancellation, and writes a JSON result:
+
+```sh
+dbus-run-session -- bash tests/kde/nested.sh "$PWD" --workspace-gestures \
+  /absolute/path/to/window-warp /absolute/path/to/WebKitWebDriver ./workspace-gesture-results
+```
+
 The native driver capabilities and automation environment variables match Tauri's [WebDriver implementation](https://github.com/tauri-apps/tauri/tree/dev/crates/tauri-driver/src).
 
 ### Firefox profiles and tabs

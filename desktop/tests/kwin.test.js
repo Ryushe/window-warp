@@ -117,6 +117,52 @@ function controlRetile(f, direction, completed) {
     });
     dispatch();
 }
+function controlRequest(f, command) {
+    let dispatch, result;
+    vm.runInNewContext(controlSource, {
+        workspace:f.workspace, WARP_CONTROL:{service:"fixture",token:"owned",action:"dispatch",ownPid:999}, Warp:f.warp,
+        Date:{now:()=>f.clock.now}, print:()=>{},
+        registerShortcut:(_id,_label,_key,callback)=>{dispatch=callback;return true;},
+        callDBus:(_service,_path,_interface,method,...args)=>{
+            if(method==="InputGeneration") args.at(-1)(JSON.stringify("generation-1"));
+            else if(method==="Next") args.at(-1)(JSON.stringify({id:1,expires:f.clock.now+5000,command}));
+            else if(method==="Reply") result=JSON.parse(args.at(-1));
+        }
+    });
+    dispatch();
+    assert.ok(result,"KWin must reply to the control request");
+    return clone(result);
+}
+
+for (const legacy of [false,true]) test(`pointer area selects the output that owns a shared boundary pixel on Plasma ${legacy ? 5 : 6}`, () => {
+    const f=fixture([],legacy);
+    const result=controlRequest(f,{kind:"pointer-area",point:{x:0,y:200}});
+    assert.deepEqual(result.result,f.right.geometry);
+});
+
+for (const legacy of [false,true]) test(`radial placement is acknowledged only after KWin confirms its position on Plasma ${legacy ? 5 : 6}`, () => {
+    const f=fixture([],legacy);
+    const target={x:-1600,y:300,width:260,height:260};
+    f.workspace.currentActivity="current-activity";
+    const picker={internalId:"picker",pid:999,caption:"Window Warp Picker",desktop:2,desktops:["other-desktop"],activities:["other-activity"],frameGeometry:{x:300,y:300,width:260,height:260}};
+    const currentDesktop=f.workspace.currentDesktop;
+    f.workspace.stackingOrder.push(picker);
+    assert.equal(controlRequest(f,{kind:"show-radial",bounds:target}).result,false);
+    assert.deepEqual(clone(picker.frameGeometry),target);
+    assert.equal(f.workspace.currentDesktop,currentDesktop);
+    assert.equal(f.workspace.currentActivity,"current-activity");
+    assert.deepEqual(clone(picker.activities),["current-activity"]);
+    if(legacy) assert.equal(picker.desktop,currentDesktop);
+    else assert.deepEqual(clone(picker.desktops),[currentDesktop]);
+    // The client can commit its default position after the first request.
+    picker.frameGeometry={x:300,y:300,width:260,height:260};
+    assert.equal(controlRequest(f,{kind:"show-radial",bounds:target}).result,false);
+    assert.deepEqual(clone(picker.frameGeometry),target);
+    picker.activities=[]; // Empty means the picker is already on every activity.
+    assert.equal(controlRequest(f,{kind:"show-radial",bounds:target}).result,true);
+    assert.deepEqual(clone(picker.activities),[]);
+    assert.equal(f.workspace.currentActivity,"current-activity");
+});
 test("KWin workspace snapshots include windows on other virtual desktops", () => {
     const f=fixture([]);
     Object.assign(f.window,{normalWindow:true,caption:"First",pid:11});

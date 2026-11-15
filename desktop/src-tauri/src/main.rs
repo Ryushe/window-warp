@@ -34,6 +34,7 @@ mod window_match;
 mod window_picker;
 #[cfg(windows)]
 mod windows_apps;
+mod workspace_launcher;
 mod workspaces;
 #[cfg(any(windows, test))]
 mod wsl;
@@ -899,14 +900,14 @@ fn main() {
         // GTK/KWin can stretch a fixed-size hidden WebKit window to the full
         // screen height on first show. Keep the undecorated popup at its
         // requested size by allowing the compositor to resize it on Linux.
-        if let Some(quick) = context
+        for window in context
             .config_mut()
             .app
             .windows
             .iter_mut()
-            .find(|window| window.label == "quick")
+            .filter(|window| window.label == "quick" || window.label == "workspace-launcher")
         {
-            quick.resizable = true;
+            window.resizable = true;
         }
         context
     };
@@ -1010,6 +1011,11 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "workspace-launcher" {
+                if let tauri::WindowEvent::Focused(focused) = event {
+                    workspace_launcher::focus_changed(*focused);
+                }
+            }
             // Windows keeps the radial picker non-focusable so releasing Win
             // cannot discard a selection. KDE focuses it and can cancel when
             // the user moves focus elsewhere.
@@ -1080,6 +1086,12 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            workspace_launcher::workspace_launcher_data,
+            workspace_launcher::set_workspace_favorites,
+            workspace_launcher::take_workspace_launcher_selection,
+            workspace_launcher::hide_workspace_launcher,
+            workspace_launcher::dismiss_workspace_launcher_on_blur,
+            workspace_launcher::show_workspace_manager,
             get_import_monitors,
             get_monitors,
             browser_bridge::bridge_status,

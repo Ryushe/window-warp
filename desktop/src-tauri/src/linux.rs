@@ -258,15 +258,23 @@ pub fn show_radial(app: &AppHandle, bounds: crate::geometry::Rect) -> Result<(),
         .get_webview_window("radial")
         .ok_or("The window picker is unavailable.")?;
     window.show().map_err(|e| e.to_string())?;
-    for _ in 0..15 {
+    let mut confirmed = 0;
+    for _ in 0..30 {
         if crate::linux_control::request(
             app,
             serde_json::json!({"kind":"show-radial","bounds":bounds}),
         )? == serde_json::Value::Bool(true)
         {
-            return Ok(());
+            confirmed += 1;
+            // Wayland can commit its initial default rectangle after mapping.
+            // Require consecutive observations before giving the picker control.
+            if confirmed >= 3 {
+                return Ok(());
+            }
+        } else {
+            confirmed = 0;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
     Err("KWin could not place the window picker.".into())
 }
@@ -390,7 +398,7 @@ pub(crate) fn enable_window_actions(app: &AppHandle, config: &Config) -> Result<
     active.bindings.retain(|b| b.action != "toggle-pause");
     // Keep indices stable for the non-gesture action IDs.
     for binding in &mut active.bindings {
-        if binding.action == "pull-app" {
+        if crate::linux_gestures::is_physical_action(&binding.action) {
             binding.enabled = false;
         }
     }

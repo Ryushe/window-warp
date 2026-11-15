@@ -1,7 +1,7 @@
 # Local checkout build for KDE Plasma on Arch Linux. This is not an AUR recipe.
 pkgname=window-warp
-pkgver=0.1.8
-pkgrel=2
+pkgver=0.1.9
+pkgrel=1
 pkgdesc='Window shortcuts and workspace restoration for KDE Plasma'
 arch=('x86_64')
 url='https://github.com/Ryushe/window-warp'

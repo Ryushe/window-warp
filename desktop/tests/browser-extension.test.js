@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import {webcrypto, createCipheriv, createDecipheriv, randomBytes} from "node:crypto";
 import {parseHTML} from "linkedom";
 
 const source = fs.readFileSync(new URL("../browser-extension/common/background.js", import.meta.url), "utf8");
@@ -9,8 +10,19 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 function event() { return {listeners:[],addListener(fn){this.listeners.push(fn);}}; }
 async function fixture(firefox = false, {installType = "development", version = "0.1.1", marker = "fixture-installation"} = {}) {
     const data = {enabled:true,pairing:"43871:0123456789abcdef0123456789abcdef",profilePath:"/profiles/work",profileName:"Work",clientId:"fixture"};
-    const calls = [], activated = [], timers = new Map(); let nextTimer = 0, windowReads = 0, reloads = 0, alarm = null, pollBlock = null;
-    const server = {live:false,requestId:""};
+    const calls = [], wireCalls = [], activated = [], timers = new Map(); let nextTimer = 0, windowReads = 0, reloads = 0, alarm = null, pollBlock = null;
+    const server = {live:false,requestId:"", behavior:"normal", key:"0123456789abcdef0123456789abcdef"};
+    const challenges = new Map();
+    const aad = (direction, client, challenge, iv = "") => Buffer.from(`window-warp/bridge/v1/${direction}/${client}/${challenge}${iv ? `/${iv}` : ""}`);
+    const encrypt = (plain, iv, associated) => {
+        const cipher=createCipheriv("aes-128-gcm",Buffer.from(server.key,"hex"),Buffer.from(iv,"hex"));
+        cipher.setAAD(associated); return Buffer.concat([cipher.update(plain),cipher.final(),cipher.getAuthTag()]).toString("base64");
+    };
+    const decrypt = (encoded, iv, associated) => {
+        const bytes=Buffer.from(encoded,"base64"), decipher=createDecipheriv("aes-128-gcm",Buffer.from(server.key,"hex"),Buffer.from(iv,"hex"));
+        decipher.setAAD(associated); decipher.setAuthTag(bytes.subarray(-16)); return Buffer.concat([decipher.update(bytes.subarray(0,-16)),decipher.final()]);
+    };
+    const respond = value => new Response(JSON.stringify(value),{headers:{"Content-Type":"application/json"}});
     const api = {
         storage:{local:{async get(){return {...data};},async set(values){Object.assign(data,values);}},onChanged:event()},
         windows:{async getAll(){windowReads++; return [
@@ -22,18 +34,40 @@ async function fixture(firefox = false, {installType = "development", version = 
         management:{async getSelf(){return {installType};}},
         alarms:{async create(name,options){alarm={name,...options};},async get(){return alarm;},async clear(){alarm=null;return true;},onAlarm:event()}
     };
-    const globals = {crypto:{randomUUID:()=>"fixture"},setTimeout:fn=>{const id=++nextTimer;timers.set(id,fn);return id;},clearTimeout:id=>timers.delete(id),fetch:async (url,options)=>{
+    const globals = {crypto:{randomUUID:()=>"fixture",getRandomValues:webcrypto.getRandomValues.bind(webcrypto),subtle:webcrypto.subtle},TextEncoder,TextDecoder,AbortController,btoa,atob,setTimeout:fn=>{const id=++nextTimer;timers.set(id,fn);return id;},clearTimeout:id=>timers.delete(id),fetch:async (url,options)=>{
         if (url.endsWith("/warp-managed.json")) { if (!marker) throw new Error("No managed marker"); return {async json(){return {id:marker};}}; }
-        const body=JSON.parse(options.body); calls.push({url,body});
-        if (body.action === "poll" && pollBlock) await pollBlock.promise;
-        return {async json(){return {...server,updated:1};}};
+        const body=JSON.parse(options.body); wireCalls.push({url,body,redirect:options.redirect});
+        if (body.action === "challenge") {
+            if (server.behavior === "network") throw new Error("unavailable");
+            if (server.behavior === "legacy") return respond({error:"Invalid browser request."});
+            if (server.behavior === "stale") return respond(server.previousChallenge);
+            const challenge=randomBytes(16).toString("hex"),iv=randomBytes(12).toString("hex");
+            challenges.set(challenge,body.nonce);
+            const result={challenge,iv,proof:encrypt(Buffer.from("window-warp-bridge-proof-v1"),iv,aad("proof",body.nonce,challenge))};
+            server.previousChallenge=result;
+            if (server.behavior === "tamper") result.proof=Buffer.alloc(45).toString("base64");
+            return respond(result);
+        }
+        if (body.action !== "secure") throw new Error("Plaintext bridge request");
+        if (server.behavior === "swap") return respond({error:"listener replaced"});
+        if (server.behavior === "replay-response") return respond(server.previousResponse);
+        const client=challenges.get(body.challenge); challenges.delete(body.challenge);
+        const request=JSON.parse(decrypt(body.ciphertext,body.iv,aad("request",client,body.challenge)).toString("utf8"));
+        calls.push({url,body:request});
+        if (request.action === "poll" && pollBlock) await pollBlock.promise;
+        const {behavior,key,previousChallenge,previousResponse,...fields}=server;
+        const iv=randomBytes(12).toString("hex"), response={...fields,updated:1};
+        const ciphertext=encrypt(Buffer.from(JSON.stringify(response)),iv,aad("response",client,body.challenge,body.iv));
+        const result={iv,ciphertext}; server.previousResponse=result;
+        return respond(result);
     }};
     globals[firefox ? "browser" : "chrome"] = api;
-    vm.runInNewContext(source, globals);
-    await tick();
+    const context=vm.createContext(globals);
+    vm.runInContext(source, context);
+    await vm.runInContext("polling", context);
     const send = (action,options) => new Promise(resolve => api.runtime.onMessage.listeners[0]({action,options},null,resolve));
     const runTimer = async () => {const [id,fn]=timers.entries().next().value; timers.delete(id); await fn(); await tick();};
-    return {api,data,calls,activated,server,send,runTimer,clearTimers(){timers.clear();},blockPoll(){let release;const promise=new Promise(resolve=>{release=resolve;});pollBlock={promise,release};},releasePoll(){const blocked=pollBlock;pollBlock=null;blocked.release();},get alarm(){return alarm;},get windowReads(){return windowReads;},get reloads(){return reloads;}};
+    return {api,data,calls,wireCalls,activated,server,send,runTimer,clearTimers(){timers.clear();},blockPoll(){let release;const promise=new Promise(resolve=>{release=resolve;});pollBlock={promise,release};},releasePoll(){const blocked=pollBlock;pollBlock=null;blocked.release();},get alarm(){return alarm;},get windowReads(){return windowReads;},get reloads(){return reloads;}};
 }
 for (const firefox of [false,true]) {
     test(`${firefox ? "Firefox" : "Chromium"} selects only the requested matching browser tab`, async () => {
@@ -63,6 +97,61 @@ test("the extension only contacts the fixed bridge port", async () => {
     assert.equal(e.calls.length,calls,"an old or malformed code cannot send requests elsewhere");
     assert.equal(e.windowReads,reads,"an invalid code is rejected before reading tabs");
 });
+test("WebCrypto AES-GCM matches the NIST zero-key known-answer vector", async () => {
+    const key=await webcrypto.subtle.importKey("raw",new Uint8Array(16),"AES-GCM",false,["encrypt"]);
+    const encrypted=await webcrypto.subtle.encrypt({name:"AES-GCM",iv:new Uint8Array(12)},key,new Uint8Array(16));
+    assert.equal(Buffer.from(encrypted).toString("hex"),"0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf");
+});
+test("an authenticated response near the bridge size limit decodes without recursive regex", async () => {
+    const e=await fixture();
+    e.server.payload="x".repeat(4 * 1024 * 1024 - 256);
+    const result=await e.send("status");
+    assert.equal(result.payload?.length,e.server.payload.length);
+});
+for (const firefox of [false,true]) {
+    test(`${firefox ? "Firefox" : "Chromium"} withholds pairing and tabs until a fresh desktop proof and encrypts the exchange`, async () => {
+        const e=await fixture(firefox);
+        const secret=e.data.pairing.split(":")[1];
+        const oldProof={...e.server.previousChallenge};
+        for (const behavior of ["legacy", "tamper", "stale", "network"]) {
+            e.server.behavior=behavior;
+            if (behavior === "stale") e.server.previousChallenge=oldProof;
+            const wire=e.wireCalls.length, reads=e.windowReads, handled=e.calls.length;
+            const result=await e.send("snapshot");
+            assert.match(result.error,/verify|securely/i);
+            assert.equal(e.windowReads,reads,`${behavior}: do not even read tabs before verification`);
+            assert.equal(e.calls.length,handled,`${behavior}: do not send an authenticated request`);
+            assert.deepEqual(e.wireCalls.slice(wire).map(call=>call.body.action),["challenge"]);
+        }
+        e.server.behavior="normal";
+        e.data.pairing=`43871:${"f".repeat(32)}`;
+        const reads=e.windowReads;
+        assert.match((await e.send("snapshot")).error,/verify/i);
+        assert.equal(e.windowReads,reads,"wrong pairing key cannot read/send tabs");
+        e.data.pairing=`43871:${secret}`;
+        e.server.behavior="swap";
+        assert.match((await e.send("snapshot")).error,/verify/i);
+        const swapped=e.wireCalls.at(-1);
+        assert.equal(swapped.body.action,"secure");
+        assert.doesNotMatch(JSON.stringify(swapped.body),/0123456789abcdef|one\.test|two\.test|fixture-installation/);
+        const nonce=e.wireCalls.at(-2).body.nonce, envelope=swapped.body;
+        const ciphertext=Buffer.from(envelope.ciphertext,"base64");
+        const attacker=createDecipheriv("aes-128-gcm",Buffer.alloc(16,0xff),Buffer.from(envelope.iv,"hex"));
+        attacker.setAAD(Buffer.from(`window-warp/bridge/v1/request/${nonce}/${envelope.challenge}`));
+        attacker.setAuthTag(ciphertext.subarray(-16));
+        assert.throws(()=>{attacker.update(ciphertext.subarray(0,-16));attacker.final();},"a listener swap cannot decrypt captured tabs");
+        assert.ok(e.wireCalls.every(call=>call.redirect === "error"));
+        e.server.behavior="normal";
+        const result=await e.send("snapshot");
+        assert.equal(result.updated,1,"valid desktop exchange remains functional");
+        assert.equal(e.calls.at(-1).body.windows[0].tabs[0].url,"https://one.test/");
+        e.server.behavior="replay-response";
+        assert.match((await e.send("snapshot")).error,/verify/i,"a response from another challenge cannot be replayed");
+        assert.ok(e.wireCalls.every(call=>!JSON.stringify(call.body).includes(secret)),"the pairing secret never appears on the wire");
+        const nonces=e.wireCalls.filter(call=>call.body.action === "challenge").map(call=>call.body.nonce);
+        assert.equal(new Set(nonces).size,nonces.length,"every challenge uses a fresh nonce");
+    });
+}
 test("Firefox alarm wakes an idle extension for an on-demand tab request", async () => {
     const e=await fixture(true);
     assert.equal(e.alarm.periodInMinutes,0.1);

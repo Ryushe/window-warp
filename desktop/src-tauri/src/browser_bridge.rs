@@ -5,6 +5,11 @@ use crate::{
     firefox::{Browser, BrowserKind, Tab},
     workspaces::{RestoreResult, WorkspaceItem},
 };
+use aes_gcm::{
+    aead::{Aead, KeyInit, Payload},
+    Aes128Gcm, Nonce,
+};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -20,9 +25,16 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager};
 
-const MAX_REQUEST: usize = 4 * 1024 * 1024;
+const MAX_PLAINTEXT: usize = 4 * 1024 * 1024;
+const MAX_REQUEST: usize = ((MAX_PLAINTEXT + 16 + 2) / 3) * 4 + 4096;
 const MAX_HEADER: usize = 16 * 1024;
+const REQUEST_READ_LIMIT: Duration = Duration::from_secs(15);
+const REQUEST_IDLE_LIMIT: Duration = Duration::from_secs(3);
 const BRIDGE_PORT: u16 = 43871;
+const SECURE_PROTOCOL_VERSION: u32 = 1;
+const CHALLENGE_LIFETIME: Duration = Duration::from_secs(30);
+const MAX_CHALLENGES: usize = 128;
+const PROOF_TEXT: &[u8] = b"window-warp-bridge-proof-v1";
 const SNAPSHOT_LIFETIME: Duration = Duration::from_secs(120);
 const IDLE_EXTENSION_WAIT: Duration = Duration::from_secs(70);
 
@@ -93,6 +105,7 @@ struct Config {
     live_clients: HashMap<String, bool>,
     port: u16,
     token: String,
+    protocol_version: u32,
     active: HashMap<String, Active>,
     opened: HashMap<String, Active>,
 }
@@ -118,7 +131,6 @@ struct ExtensionWindow {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Request {
-    token: String,
     action: String,
     browser: BrowserKind,
     #[serde(default)]
@@ -1916,6 +1928,7 @@ pub fn restore_enabled(app: &AppHandle) -> Result<(), String> {
 }
 fn prepare_bridge_config(config: &mut Config) {
     if config.port != BRIDGE_PORT
+        || config.protocol_version != SECURE_PROTOCOL_VERSION
         || config.token.len() != 32
         || !config.token.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -1924,6 +1937,7 @@ fn prepare_bridge_config(config: &mut Config) {
         config.token = uuid::Uuid::new_v4().simple().to_string();
     }
     config.port = BRIDGE_PORT;
+    config.protocol_version = SECURE_PROTOCOL_VERSION;
 }
 fn bind_bridge(port: u16) -> Result<TcpListener, String> {
     TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).map_err(|_| {
@@ -1951,9 +1965,16 @@ fn start(app: &AppHandle) -> Result<(), String> {
     state.running = Some(running.clone());
     let app = app.clone();
     state.worker = Some(std::thread::spawn(move || {
+        let mut secure = match SecureBridge::new(&config.token) {
+            Ok(secure) => secure,
+            Err(_) => {
+                running.store(false, Ordering::SeqCst);
+                return;
+            }
+        };
         while running.load(Ordering::SeqCst) {
             match listener.accept() {
-                Ok((stream, _)) => serve(stream, &app, &config.token, &running),
+                Ok((stream, _)) => serve(stream, &app, &mut secure, &running),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(100))
                 }
@@ -2126,21 +2147,205 @@ pub fn prepare_extension(app: AppHandle, browser: String) -> Result<String, Stri
     Ok(path.to_string_lossy().into_owned())
 }
 
-fn serve(mut stream: TcpStream, app: &AppHandle, token: &str, running: &AtomicBool) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+struct Challenge {
+    client_nonce: String,
+    expires: Instant,
+}
+
+/// One-use challenges are scoped to one running listener. A restart discards
+/// them, so an old encrypted request cannot be replayed after a restart.
+struct SecureBridge {
+    cipher: Aes128Gcm,
+    challenges: HashMap<String, Challenge>,
+}
+
+fn random_hex<const N: usize>() -> Result<String, String> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).map_err(|_| "Cannot secure the browser connection.")?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn decode_hex(value: &str, length: usize) -> Result<Vec<u8>, String> {
+    if value.len() != length * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid secure browser request.".into());
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).map_err(|_| "Invalid secure browser request.")?;
+            u8::from_str_radix(text, 16).map_err(|_| "Invalid secure browser request.".into())
+        })
+        .collect()
+}
+
+fn lower_hex(value: &str, length: usize) -> Result<(), String> {
+    if value.len() != length * 2
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("Invalid secure browser request.".into());
+    }
+    Ok(())
+}
+
+fn bridge_aad(direction: &str, client: &str, challenge: &str, request_iv: Option<&str>) -> String {
+    let mut value = format!("window-warp/bridge/v1/{direction}/{client}/{challenge}");
+    if let Some(iv) = request_iv {
+        value.push('/');
+        value.push_str(iv);
+    }
+    value
+}
+
+impl SecureBridge {
+    fn new(token: &str) -> Result<Self, String> {
+        let key = decode_hex(token, 16)?;
+        let cipher =
+            Aes128Gcm::new_from_slice(&key).map_err(|_| "Cannot secure the browser connection.")?;
+        Ok(Self {
+            cipher,
+            challenges: HashMap::new(),
+        })
+    }
+    fn seal(&self, plaintext: &[u8], aad: &str) -> Result<(String, String), String> {
+        let iv = random_hex::<12>()?;
+        let nonce = decode_hex(&iv, 12)?;
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| "Cannot secure the browser connection.")?;
+        Ok((iv, BASE64.encode(ciphertext)))
+    }
+    fn challenge(&mut self, client: &str, now: Instant) -> Result<serde_json::Value, String> {
+        lower_hex(client, 32)?;
+        self.challenges.retain(|_, entry| entry.expires > now);
+        if self.challenges.len() >= MAX_CHALLENGES {
+            return Err("Browser connection is busy. Try again.".into());
+        }
+        let mut id = random_hex::<16>()?;
+        for _ in 0..3 {
+            if !self.challenges.contains_key(&id) {
+                break;
+            }
+            id = random_hex::<16>()?;
+        }
+        if self.challenges.contains_key(&id) {
+            return Err("Cannot secure the browser connection.".into());
+        }
+        let aad = bridge_aad("proof", client, &id, None);
+        let (iv, proof) = self.seal(PROOF_TEXT, &aad)?;
+        self.challenges.insert(
+            id.clone(),
+            Challenge {
+                client_nonce: client.to_string(),
+                expires: now + CHALLENGE_LIFETIME,
+            },
+        );
+        Ok(serde_json::json!({"challenge":id,"iv":iv,"proof":proof}))
+    }
+    fn open(
+        &mut self,
+        id: &str,
+        iv: &str,
+        ciphertext: &str,
+        now: Instant,
+    ) -> Result<(Vec<u8>, String), String> {
+        lower_hex(id, 16)?;
+        lower_hex(iv, 12)?;
+        if ciphertext.len() > ((MAX_PLAINTEXT + 16 + 2) / 3) * 4 {
+            return Err("Browser request is too large.".into());
+        }
+        let entry = self
+            .challenges
+            .get(id)
+            .ok_or("The browser challenge expired. Try again.")?;
+        if entry.expires <= now {
+            self.challenges.remove(id);
+            return Err("The browser challenge expired. Try again.".into());
+        }
+        let aad = bridge_aad("request", &entry.client_nonce, id, None);
+        let response_aad = bridge_aad("response", &entry.client_nonce, id, Some(iv));
+        let nonce = decode_hex(iv, 12)?;
+        let bytes = BASE64
+            .decode(ciphertext)
+            .map_err(|_| "Invalid secure browser request.")?;
+        let plaintext = self
+            .cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &bytes,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| {
+                "Cannot verify the browser connection. Reconnect using the current pairing code."
+            })?;
+        self.challenges.remove(id);
+        if plaintext.len() > MAX_PLAINTEXT {
+            return Err("Browser request is too large.".into());
+        }
+        Ok((plaintext, response_aad))
+    }
+    fn process(
+        &mut self,
+        body: &[u8],
+        now: Instant,
+        handle: impl FnOnce(&[u8]) -> serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let wire: serde_json::Value =
+            serde_json::from_slice(body).map_err(|_| "Invalid browser request.")?;
+        let field = |name: &str| {
+            wire.get(name)
+                .and_then(serde_json::Value::as_str)
+                .ok_or("Invalid secure browser request.")
+        };
+        match field("action")? {
+            "challenge" => self.challenge(field("nonce")?, now),
+            "secure" => {
+                let (plaintext, aad) =
+                    self.open(field("challenge")?, field("iv")?, field("ciphertext")?, now)?;
+                let result = handle(&plaintext);
+                let mut output = serde_json::to_vec(&result)
+                    .map_err(|_| "Cannot encode the browser response.")?;
+                if output.len() > MAX_PLAINTEXT {
+                    output = br#"{"error":"The browser response is too large. Reduce the saved tabs and try again."}"#.to_vec();
+                }
+                let (iv, ciphertext) = self.seal(&output, &aad)?;
+                Ok(serde_json::json!({"iv":iv,"ciphertext":ciphertext}))
+            }
+            _ => Err("Update the browser extension and Window Warp, then reconnect.".into()),
+        }
+    }
+}
+
+fn serve(mut stream: TcpStream, app: &AppHandle, secure: &mut SecureBridge, running: &AtomicBool) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let (origin, response) = match read_request(&mut stream) {
         Ok((origin, body)) => {
-            let result = serde_json::from_slice::<Request>(&body)
-                .map_err(|_| "Invalid browser request.".to_string())
-                .and_then(|request| {
-                    if request.token != token || !running.load(Ordering::SeqCst) {
-                        return Err(
-                            "The browser connection is off or the pairing code is wrong.".into(),
-                        );
-                    }
-                    handle(app, request, running)
-                });
+            let result = if running.load(Ordering::SeqCst) {
+                secure.process(&body, Instant::now(), |plaintext| {
+                    serde_json::from_slice::<Request>(plaintext)
+                        .map_err(|_| "Invalid browser request.".to_string())
+                        .and_then(|request| {
+                            if !running.load(Ordering::SeqCst) {
+                                return Err("The browser connection is off.".into());
+                            }
+                            handle(app, request, running)
+                        })
+                        .unwrap_or_else(|error| serde_json::json!({"error":error}))
+                })
+            } else {
+                Err("The browser connection is off.".into())
+            };
             (
                 origin,
                 result.unwrap_or_else(|error| serde_json::json!({"error":error})),
@@ -2157,12 +2362,42 @@ fn serve(mut stream: TcpStream, app: &AppHandle, token: &str, running: &AtomicBo
     let _ = stream.write_all(&body);
 }
 fn read_request(stream: &mut TcpStream) -> Result<(Option<String>, Vec<u8>), String> {
+    read_request_until(stream, Instant::now() + REQUEST_READ_LIMIT)
+}
+
+fn read_request_until(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<(Option<String>, Vec<u8>), String> {
+    fn read_part(
+        stream: &mut TcpStream,
+        buffer: &mut [u8],
+        deadline: Instant,
+    ) -> Result<usize, String> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Browser request timed out.".into());
+        }
+        // The idle timeout alone resets with every byte; also bound the entire
+        // request so a slow sender cannot hold the sole bridge worker forever.
+        stream
+            .set_read_timeout(Some(
+                remaining
+                    .min(REQUEST_IDLE_LIMIT)
+                    .max(Duration::from_millis(1)),
+            ))
+            .map_err(|_| "Cannot configure the browser request timeout.")?;
+        stream.read(buffer).map_err(|error| match error.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                "Browser request timed out.".into()
+            }
+            _ => "Cannot read browser request.".into(),
+        })
+    }
     let mut data = Vec::new();
     let mut buffer = [0u8; 4096];
     let end = loop {
-        let count = stream
-            .read(&mut buffer)
-            .map_err(|_| "Cannot read browser request.")?;
+        let count = read_part(stream, &mut buffer, deadline)?;
         if count == 0 {
             return Err("Incomplete browser request.".into());
         }
@@ -2217,9 +2452,7 @@ fn read_request(stream: &mut TcpStream) -> Result<(Option<String>, Vec<u8>), Str
         return Err("Browser request is too large.".into());
     }
     while data.len() - end < length {
-        let count = stream
-            .read(&mut buffer)
-            .map_err(|_| "Cannot read browser request.")?;
+        let count = read_part(stream, &mut buffer, deadline)?;
         if count == 0 {
             return Err("Incomplete browser request.".into());
         }
@@ -3850,7 +4083,6 @@ fn assign_browser(
     allow_profile_change: bool,
 ) -> bool {
     let request = Request {
-        token: String::new(),
         action: String::new(),
         browser: snapshot.browser,
         client_id: String::new(),
@@ -4365,6 +4597,7 @@ mod tests {
         };
         prepare_bridge_config(&mut config);
         assert_eq!(config.port, BRIDGE_PORT);
+        assert_eq!(config.protocol_version, SECURE_PROTOCOL_VERSION);
         assert_ne!(config.token, old_token);
         assert_eq!(config.token.len(), 32);
         let current = config.token.clone();
@@ -4374,6 +4607,249 @@ mod tests {
         prepare_bridge_config(&mut config);
         assert_ne!(config.token, "invalid");
         assert_eq!(config.token.len(), 32);
+        // A plaintext-era configuration may already use the fixed port; it
+        // still needs a new secret because its old one was sent over HTTP.
+        let mut fixed_legacy = Config {
+            port: BRIDGE_PORT,
+            token: old_token.into(),
+            ..Default::default()
+        };
+        prepare_bridge_config(&mut fixed_legacy);
+        assert_ne!(fixed_legacy.token, old_token);
+        assert_eq!(fixed_legacy.protocol_version, SECURE_PROTOCOL_VERSION);
+        let renewed = fixed_legacy.token.clone();
+        prepare_bridge_config(&mut fixed_legacy);
+        assert_eq!(fixed_legacy.token, renewed);
+    }
+
+    #[test]
+    fn aes_gcm_matches_the_nist_zero_key_known_answer() {
+        let cipher = Aes128Gcm::new_from_slice(&[0; 16]).unwrap();
+        let output = cipher
+            .encrypt(Nonce::from_slice(&[0; 12]), &[0; 16][..])
+            .unwrap();
+        assert_eq!(
+            output,
+            decode_hex(
+                "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf",
+                32
+            )
+            .unwrap()
+        );
+    }
+
+    fn secure_test_frame(
+        secure: &SecureBridge,
+        client: &str,
+        challenge: &str,
+        iv: &str,
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        let nonce = decode_hex(iv, 12).unwrap();
+        let aad = bridge_aad("request", client, challenge, None);
+        let ciphertext = secure
+            .cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .unwrap();
+        serde_json::to_vec(&serde_json::json!({"action":"secure", "challenge":challenge, "iv":iv, "ciphertext":BASE64.encode(ciphertext)})).unwrap()
+    }
+
+    #[test]
+    fn secure_exchange_authenticates_proof_payload_response_and_rejects_replay() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let mut secure = SecureBridge::new(token).unwrap();
+        let now = Instant::now();
+        let client = "11".repeat(32);
+        let hello = secure.challenge(&client, now).unwrap();
+        let id = hello["challenge"].as_str().unwrap();
+        let proof_iv = decode_hex(hello["iv"].as_str().unwrap(), 12).unwrap();
+        let proof = BASE64.decode(hello["proof"].as_str().unwrap()).unwrap();
+        let aad = bridge_aad("proof", &client, id, None);
+        assert_eq!(
+            secure
+                .cipher
+                .decrypt(
+                    Nonce::from_slice(&proof_iv),
+                    Payload {
+                        msg: &proof,
+                        aad: aad.as_bytes()
+                    }
+                )
+                .unwrap(),
+            PROOF_TEXT
+        );
+        let wrong = SecureBridge::new(&"ff".repeat(16)).unwrap();
+        assert!(wrong
+            .cipher
+            .decrypt(
+                Nonce::from_slice(&proof_iv),
+                Payload {
+                    msg: &proof,
+                    aad: aad.as_bytes()
+                }
+            )
+            .is_err());
+        let stale_aad = bridge_aad("proof", &"22".repeat(32), id, None);
+        assert!(secure
+            .cipher
+            .decrypt(
+                Nonce::from_slice(&proof_iv),
+                Payload {
+                    msg: &proof,
+                    aad: stale_aad.as_bytes()
+                }
+            )
+            .is_err());
+
+        let iv = "33".repeat(12);
+        let frame = secure_test_frame(
+            &secure,
+            &client,
+            id,
+            &iv,
+            br#"{"action":"poll","browser":"firefox"}"#,
+        );
+        let reply = secure
+            .process(&frame, now, |plain| {
+                assert_eq!(plain, br#"{"action":"poll","browser":"firefox"}"#);
+                serde_json::json!({"ok":true})
+            })
+            .unwrap();
+        let response_iv = decode_hex(reply["iv"].as_str().unwrap(), 12).unwrap();
+        let response = BASE64
+            .decode(reply["ciphertext"].as_str().unwrap())
+            .unwrap();
+        let response_aad = bridge_aad("response", &client, id, Some(&iv));
+        let plaintext = secure
+            .cipher
+            .decrypt(
+                Nonce::from_slice(&response_iv),
+                Payload {
+                    msg: &response,
+                    aad: response_aad.as_bytes(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&plaintext).unwrap(),
+            serde_json::json!({"ok":true})
+        );
+        let other_aad = bridge_aad("response", &client, id, Some(&"44".repeat(12)));
+        assert!(secure
+            .cipher
+            .decrypt(
+                Nonce::from_slice(&response_iv),
+                Payload {
+                    msg: &response,
+                    aad: other_aad.as_bytes()
+                }
+            )
+            .is_err());
+        assert!(secure
+            .process(&frame, now, |_| panic!("replay reached handler"))
+            .is_err());
+        let mut restarted = SecureBridge::new(token).unwrap();
+        assert!(restarted
+            .process(&frame, now, |_| panic!("old challenge survived restart"))
+            .is_err());
+    }
+
+    #[test]
+    fn secure_challenges_are_bounded_expiring_and_only_consumed_after_authentication() {
+        let mut secure = SecureBridge::new(&"aa".repeat(16)).unwrap();
+        let now = Instant::now();
+        let client = "ab".repeat(32);
+        let hello = secure.challenge(&client, now).unwrap();
+        let id = hello["challenge"].as_str().unwrap();
+        let iv = "12".repeat(12);
+        let mut tampered: serde_json::Value =
+            serde_json::from_slice(&secure_test_frame(&secure, &client, id, &iv, b"{}")).unwrap();
+        tampered["ciphertext"] = serde_json::Value::String(BASE64.encode([0u8; 18]));
+        assert!(secure
+            .process(&serde_json::to_vec(&tampered).unwrap(), now, |_| panic!(
+                "tampering reached handler"
+            ))
+            .is_err());
+        assert!(
+            secure.challenges.contains_key(id),
+            "invalid ciphertext does not consume a valid challenge"
+        );
+        let valid = secure_test_frame(&secure, &client, id, &iv, b"{}");
+        assert!(secure
+            .process(&valid, now + CHALLENGE_LIFETIME, |_| panic!(
+                "expired challenge reached handler"
+            ))
+            .is_err());
+        assert!(!secure.challenges.contains_key(id));
+        assert!(secure.challenge("bad", now).is_err());
+        for _ in 0..MAX_CHALLENGES {
+            secure.challenge(&client, now).unwrap();
+        }
+        assert!(secure.challenge(&client, now).is_err());
+        assert!(secure.challenge(&client, now + CHALLENGE_LIFETIME).is_ok());
+    }
+
+    #[test]
+    fn secure_bridge_rejects_plaintext_and_oversized_input_before_dispatch() {
+        let mut secure = SecureBridge::new(&"aa".repeat(16)).unwrap();
+        let now = Instant::now();
+        assert!(secure
+            .process(
+                br#"{"token":"old-secret","action":"poll","browser":"firefox"}"#,
+                now,
+                |_| panic!("plaintext reached handler")
+            )
+            .is_err());
+        let client = "ab".repeat(32);
+        let hello = secure.challenge(&client, now).unwrap();
+        let id = hello["challenge"].as_str().unwrap();
+        let oversized = "A".repeat(((MAX_PLAINTEXT + 16 + 2) / 3) * 4 + 4);
+        assert!(secure.open(id, &"11".repeat(12), &oversized, now).is_err());
+        assert!(secure.challenges.contains_key(id));
+    }
+
+    #[test]
+    fn secure_plaintext_limit_accepts_boundary_and_consumes_oversized_authenticated_frames() {
+        let mut secure = SecureBridge::new(&"aa".repeat(16)).unwrap();
+        let now = Instant::now();
+        let client = "ab".repeat(32);
+        let hello = secure.challenge(&client, now).unwrap();
+        let id = hello["challenge"].as_str().unwrap();
+        let frame = secure_test_frame(
+            &secure,
+            &client,
+            id,
+            &"12".repeat(12),
+            &vec![b'x'; MAX_PLAINTEXT],
+        );
+        assert!(frame.len() <= MAX_REQUEST);
+        assert!(secure
+            .process(&frame, now, |plain| {
+                assert_eq!(plain.len(), MAX_PLAINTEXT);
+                serde_json::json!({"ok":true})
+            })
+            .is_ok());
+        let hello = secure.challenge(&client, now).unwrap();
+        let id = hello["challenge"].as_str().unwrap();
+        let oversized = secure_test_frame(
+            &secure,
+            &client,
+            id,
+            &"13".repeat(12),
+            &vec![b'x'; MAX_PLAINTEXT + 1],
+        );
+        assert!(secure
+            .process(&oversized, now, |_| panic!(
+                "oversized plaintext reached handler"
+            ))
+            .is_err());
+        assert!(!secure.challenges.contains_key(id));
     }
 
     #[test]
@@ -6848,5 +7324,64 @@ mod tests {
         assert!(parse("chrome-extension://abc123").is_ok());
         assert!(parse("moz-extension://abc-123").is_ok());
         assert!(parse("https://example.test").is_err());
+    }
+}
+
+#[cfg(test)]
+mod request_deadline_tests {
+    use super::*;
+
+    fn trickle_request(prefix: &[u8]) -> (Result<(Option<String>, Vec<u8>), String>, Duration) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let prefix = prefix.to_vec();
+        let finished = Arc::new(AtomicBool::new(false));
+        let sender_finished = finished.clone();
+        let mut client = TcpStream::connect(address).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let sender = std::thread::spawn(move || {
+            client.write_all(&prefix).unwrap();
+            while !sender_finished.load(Ordering::SeqCst) {
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let started = Instant::now();
+        let result = read_request_until(&mut stream, started + Duration::from_millis(150));
+        let elapsed = started.elapsed();
+        finished.store(true, Ordering::SeqCst);
+        sender.join().unwrap();
+        (result, elapsed)
+    }
+
+    #[test]
+    fn a_trickling_header_or_body_cannot_extend_the_deadline() {
+        for prefix in [
+            &b"POST /bridge HTTP/1.1\r\nOrigin: chrome-extension://fixture"[..],
+            &b"POST /bridge HTTP/1.1\r\nOrigin: chrome-extension://fixture\r\nContent-Length: 2048\r\n\r\n"[..],
+        ] {
+            let (result, elapsed) = trickle_request(prefix);
+            assert_eq!(result.unwrap_err(), "Browser request timed out.");
+            assert!(elapsed < Duration::from_secs(2), "read took {elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn maximum_sized_request_can_arrive_before_the_deadline() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let sender = std::thread::spawn(move || {
+            write!(client, "POST /bridge HTTP/1.1\r\nOrigin: moz-extension://fixture\r\nContent-Length: {MAX_REQUEST}\r\n\r\n").unwrap();
+            client.write_all(&vec![b'x'; MAX_REQUEST]).unwrap();
+        });
+        let (origin, body) = read_request(&mut stream).unwrap();
+        sender.join().unwrap();
+        assert_eq!(origin.as_deref(), Some("moz-extension://fixture"));
+        assert_eq!(body.len(), MAX_REQUEST);
+        assert!(body.iter().all(|byte| *byte == b'x'));
     }
 }

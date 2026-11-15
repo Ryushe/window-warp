@@ -103,6 +103,9 @@ elif [[ "${2:-}" == "--gui" ]]; then
 elif [[ "${2:-}" == "--quick-gui" ]]; then
     shift 2
     "$fixture_python" "$root/tests/kde/quick_e2e.py" "$@"
+elif [[ "${2:-}" == "--workspace-gestures" ]]; then
+    shift 2
+    "$fixture_python" "$root/tests/kde/workspace_gestures.py" "$@"
 else
     "$fixture_python" "$root/tests/kde/live.py" "$root/src-tauri/kwin/warp.js"
 fi
