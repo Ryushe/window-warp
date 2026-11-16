@@ -3,8 +3,8 @@
 - **Status:** 0.1.9 candidate checkpoint; native KDE, package, physical-key and release gates remain open.
 - **Base:** `v0.1.8` (`555b9f7`); prior follow-up checkpoint `adf1578`.
 - **Working ref:** `codex/window-warp-018-followup` in the attached worktree.
-- **Implementation checkpoint:** `813cacb`; sync-hotkey reliability and feedback
-  are in the current worktree/next checkpoint.
+- **Implementation checkpoint:** `cb8ee25`; sync-hotkey feedback and targeted
+  browser discovery are in the current worktree/next checkpoint.
 - **Intended integration target:** `refs/heads/main`. The target was fetched at
   `555b9f7`; fetch and reconcile again before integration. The original checkout
   contains unrelated changes and has not been altered.
@@ -30,18 +30,26 @@ up to eight user-selected favorites on hold. The same safe workspace-open flow
 checks other virtual desktops and preserves partial failures. A separate optional
 combined shortcut captures a workspace on one press or syncs the most recently
 linked browser window on two; the prior separate actions remain available. New
-configurations include all three, while existing bindings are retained. Windows uses the existing single
+configurations use Win+Y for the combined shortcut and retain separate workspace
+and browser actions; existing bindings are retained. Windows uses the existing single
 hook; KDE uses the native physical-cycle companion. KDE's picker placement now
 checks the containing output and confirms the mapped geometry; it stays on the
 current virtual desktop and activity.
 
-The browser sync shortcut requests fresh snapshots from connected extensions,
-then writes only the most recently linked session/window destination. An absent,
+The browser sync shortcut requests fresh tabs from the most recently linked
+extension client and window, then writes only that session/window destination.
+Other connected profiles cannot complete the request early or share their tabs.
+An extension without targeted-request support must be updated before this
+shortcut can sync. An absent,
 changed, ambiguous or competing live link requires review. Workspace hotkey
 sync only saves a unique matching workspace with unchanged window placement and
 fresh explicitly linked browser tabs; moved or resized windows go to review.
 Ownership generations and saved-store checks reject changes during capture.
-Successful syncs show a dismissible in-app notice; failures remain visible.
+Sync shortcuts show a compact, non-focusing progress notice followed by a
+success, review, or error result. If the optional notice cannot be created,
+Window Warp opens its main window instead. Workspace review becomes success
+only after the user saves. The isolated preview's Win+Y binding was adjusted for
+the user's test; other existing installations were not migrated.
 The single/double-press interval is 500 ms on Windows and KDE. Physical keyboard
 verification remains a release gate.
 
@@ -51,6 +59,29 @@ ABI and distribution-specific package requirements visible.
 
 ## Evidence
 
+- 2026-11-15 sync feedback follow-up: `npm run check`, all 476 JavaScript
+  tests, and 231 Windows Rust tests passed; nine Rust tests are ignored. The
+  local-mock and socket tests required loopback access outside the sandbox.
+- The isolated real Firefox fixture
+  `sync-hotkeys-e2e/WARP-NATIVE-c35a9056-a7cc-4215-bae8-3e2cebc3921b/result.json`
+  passed: a double gesture from an owned non-browser window saved a newly
+  opened tab to the explicitly linked Firefox destination and displayed
+  progress and success without taking focus; a single gesture displayed review
+  and reported success after the owned workspace was saved. This run used the
+  configured notice as an automatically created window.
+- The final optional-window creation path passed the separate native fixture
+  `sync-hotkeys-e2e/WARP-NATIVE-366190a3-6f99-4e7e-8197-179a544ac7cf/result.json`,
+  including a compact, non-focusing browser-sync result and both gesture paths.
+  It ran alongside the user's preview without using its bridge port. Independent
+  review covered the optional startup fallback, notice races, focused browser
+  targeting, and old-extension handling.
+- Nebula's offline Linux build passed, and the private two-output KWin fixture
+  passed both sync gestures, the review and error notices, and radial placement
+  under the pointer on both outputs. Its result is
+  `/home/ryushe/.cache/warp-sync-feedback-20261115-a1/results/workspace-gestures-result.json`.
+  KWin placed the 380×86 non-focusing notice in the center of its virtual
+  output rather than honoring the requested corner. Physical Windows Win+Y and
+  actual KDE displays, scaling, and notice placement remain manual checks.
 - Sync-hotkey follow-up: 471 JavaScript tests and 227 Windows Rust tests passed;
   nine Rust tests remain ignored. Coverage includes exact extension ownership,
   stale/relinked sessions, competing live writers, queued shortcut requests,

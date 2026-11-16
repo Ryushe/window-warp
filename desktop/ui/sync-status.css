@@ -1,0 +1,13 @@
+:root { color-scheme: dark; font-family: system-ui, sans-serif; }
+* { box-sizing: border-box; }
+html, body { margin: 0; width: 100%; height: 100%; background: #262421; color: #f3efe6; }
+.notice { display: flex; align-items: center; gap: 14px; height: 100%; padding: 14px 18px; border: 1px solid #665b4d; }
+.indicator { flex: 0 0 18px; width: 18px; height: 18px; border: 2px solid #625a4e; border-top-color: #e4c07a; border-radius: 50%; animation: spin .8s linear infinite; }
+strong { font-size: 13px; color: #e4c07a; }
+p { margin: 3px 0 0; font-size: 14px; line-height: 1.3; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+body.success .indicator, body.review .indicator, body.error .indicator { display: grid; place-items: center; border: 0; animation: none; font-weight: 700; }
+body.success .indicator::before { content: "✓"; color: #63cf89; }
+body.review .indicator::before { content: "!"; color: #e4c07a; }
+body.error .indicator::before { content: "!"; color: #e7a097; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .indicator { animation: none; } }

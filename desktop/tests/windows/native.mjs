@@ -24,6 +24,7 @@ const chromiumOnly = process.argv.includes("--chromium-only");
 const chooserOnly = process.argv.includes("--chooser-only");
 const uxOnly = process.argv.includes("--ux-only");
 const firefoxExtensionOnly = process.argv.includes("--firefox-extension-only");
+const syncE2e = process.argv.includes("--sync-e2e");
 const fastOnly = process.argv.includes("--fast-only");
 const holdLetterOnly = process.argv.includes("--hold-letter-only");
 const holdEditorOnly = process.argv.includes("--hold-editor-only");
@@ -66,12 +67,12 @@ const override = {
     app:{appDirectoriesOverride:state, windows:[{
         label:"main", title:marker, width:1050, height:760, minWidth:760, minHeight:560,
         additionalBrowserArgs:`--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`
-    }, ...JSON.parse(fs.readFileSync(path.join(desktop,"src-tauri/tauri.conf.json"),"utf8")).app.windows.filter(w=>["radial","quick","workspace-launcher"].includes(w.label)).map(w=>({...w,additionalBrowserArgs:`--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`}))]}
+    }, ...JSON.parse(fs.readFileSync(path.join(desktop,"src-tauri/tauri.conf.json"),"utf8")).app.windows.filter(w=>["radial","quick","workspace-launcher","sync-status"].includes(w.label)).map(w=>({...w,additionalBrowserArgs:`--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`}))]}
 };
 fs.writeFileSync(path.join(output, "build-config.json"), JSON.stringify(override, null, 2));
 const actions = ["push-left", "push-right", "pull", "tile-left", "tile-right", "toggle-pause", "open-editor", "open-workspaces", "update-workspace"];
 if (chromiumOnly) actions.push("sync-browser");
-if (gesturesOnly) actions.push("sync-gesture");
+if (gesturesOnly || firefoxExtensionOnly) actions.push("sync-gesture");
 const config = {version:1, settings:{mainMonitor:0,burnerMonitor:2,enableOnLaunch:false,quickModifier:"Alt"}, bindings:actions.map((action,index) => ({
     label:action, shortcut:`Ctrl+Alt+Shift+F${13+index}`, action, enabled:true, appMatch:"", mainMonitorAction:"burner", burnerLayout:"float"
 }))};
@@ -332,9 +333,13 @@ try {
             await native("held_tap", {key:0x85});
         } finally { await native("key_up").catch(()=>{}); }
         await wait("!document.querySelector('#workspaces-page').hidden && !document.querySelector('#workspace-library').hidden && document.activeElement?.id === 'saved-browsers-heading'", "double press opens saved-browser sync", 10000);
+        await until(()=>invoke("current_sync_notice"), notice=>notice && ["review","error"].includes(notice.phase), "browser sync result notice");
+        const syncFeedback = await until(()=>native("sync_notice_state"), state=>state.visible, "visible sync feedback");
+        assert.equal(syncFeedback.foreground, false, "the sync feedback must not take focus");
+        assert.ok(syncFeedback.width >= 250 && syncFeedback.width < 1200 && syncFeedback.height >= 50 && syncFeedback.height < 300, "the sync feedback stays compact");
         await sleep(500);
         assert.deepEqual(await evaluate("window.__workspaceStarts"), [], "double press must not also capture a workspace");
-        checks.push("double press selects saved-browser sync without a workspace capture");
+        checks.push("double press selects saved-browser sync without a workspace capture and shows a compact non-focusing result");
 
         // A repeat while held is not a second press. One completed stroke
         // should start exactly one workspace capture after the interval.
@@ -2021,7 +2026,7 @@ try {
         checks.push('clicking a browser card selects it; Cancel preserves tabs and Ctrl+Shift+R replaces only the selected browser');
     }
     if (firefoxExtensionOnly) {
-        await testFirefoxExtension({output,marker,native,fixtureWindow:fixture.windows[0],invoke,until,checks,report,evaluate,click,input,wait,focusFixture:()=>native('focus',{window:fixture.windows[0]})});
+        await testFirefoxExtension({output,marker,native,fixtureWindow:fixture.windows[0],invoke,until,checks,report,evaluate,click,input,wait,syncE2e,focusFixture:()=>native('focus',{window:fixture.windows[0]})});
     }
     // Exercise the real native tray callback/menu route before failure-only
     // process cleanup below. This does not click Explorer's notification area.

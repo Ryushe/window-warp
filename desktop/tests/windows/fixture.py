@@ -870,6 +870,26 @@ try:
                 if not user.GetWindowRect(hwnd, c.byref(rect)):
                     raise c.WinError(c.get_last_error())
                 result = {"handle":hwnd,"rect":{"x":rect.left,"y":rect.top,"width":rect.right-rect.left,"height":rect.bottom-rect.top}}
+            elif command == "sync_notice_state":
+                notices = []
+                for hwnd in all_windows():
+                    pid = w.DWORD()
+                    user.GetWindowThreadProcessId(hwnd, c.byref(pid))
+                    if pid.value != args.app_pid:
+                        continue
+                    title = c.create_unicode_buffer(256)
+                    user.GetWindowTextW(hwnd, title, len(title))
+                    if title.value == "Window Warp sync":
+                        checked_app_window(hwnd)
+                        notices.append(hwnd)
+                if len(notices) != 1:
+                    raise RuntimeError(f"Expected one owned sync notice; found {len(notices)}")
+                hwnd = notices[0]
+                rect = w.RECT()
+                if not user.GetWindowRect(hwnd, c.byref(rect)):
+                    raise c.WinError(c.get_last_error())
+                result = {"visible":bool(user.IsWindowVisible(hwnd)),"foreground":user.GetForegroundWindow() == hwnd,
+                          "width":rect.right-rect.left,"height":rect.bottom-rect.top}
             elif command == "app_window":
                 found = []
                 @ENUMWINDOWS

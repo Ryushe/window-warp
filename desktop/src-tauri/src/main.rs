@@ -29,6 +29,7 @@ mod process_info;
 mod radial;
 mod retile;
 mod startup;
+mod sync_notice;
 mod terminal;
 mod window_match;
 mod window_picker;
@@ -883,6 +884,14 @@ fn show(app: &AppHandle) {
     #[cfg(not(windows))]
     show_now(app);
 }
+fn show_sync_review(app: &AppHandle, id: u64) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if sync_notice::needs_review(id) {
+            show_now(&app);
+        }
+    });
+}
 fn show_now(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         #[cfg(windows)]
@@ -945,6 +954,9 @@ fn main() {
     let builder = builder.manage(linux_control::ControlState::default());
     builder
         .setup(|app| {
+            if let Err(error) = sync_notice::install(app.handle()) {
+                eprintln!("Could not create sync feedback: {error}");
+            }
             if let Err(error) = browser_bridge::refresh_prepared_extensions(app.handle()) {
                 eprintln!("Extension update: {error}");
             }
@@ -1130,6 +1142,9 @@ fn main() {
             browser_bridge::current_browser_tabs,
             browser_bridge::sync_last_linked_browser,
             browser_bridge::sync_captured_workspace,
+            sync_notice::current_sync_notice,
+            sync_notice::finish_sync_notice,
+            sync_notice::hide_sync_notice,
             browser_bridge::current_workspace_tabs,
             browser_bridge::update_saved_workspace_tabs,
             browser_bridge::set_bridge_enabled,

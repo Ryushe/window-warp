@@ -22,6 +22,7 @@
     let deletingBrowser = false;
     let refreshPending = false;
     let hotkeySyncing = false;
+    let queuedHotkeyNotice = undefined;
     let request = 0;
     const expandedBrowsers = new Set();
     const syncingBrowsers = new Set();
@@ -424,13 +425,21 @@
         if (!profile || !card) { feedback("That saved browser is no longer available.", true); return; }
         openBrowserEdit(profile, card.querySelector('[data-action="edit"]'));
     });
-    window.addEventListener("warp-browser-sync-request", async () => {
-        if (hotkeySyncing) return;
+    window.addEventListener("warp-browser-sync-request", async event => {
+        const noticeId = event.detail?.noticeId;
+        const finishNotice = (phase, message) => {
+            if (noticeId) {
+                native.core.invoke("finish_sync_notice", {id:noticeId, phase, message:message.slice(0, 200)}).catch(() => {});
+            }
+        };
+        const shortName = name => { const chars=Array.from(name); return chars.length > 48 ? `${chars.slice(0,47).join("")}…` : name; };
+        if (hotkeySyncing) { queuedHotkeyNotice = noticeId ?? null; return; }
         if (browserEdit || destination || deletingBrowser) {
             const message = "Finish or cancel this edit before using the sync shortcut.";
             if (browserEdit) editorFeedback(message, true);
             else if (destination) dialogFeedback(message, true);
             else feedback("Wait for the browser deletion to finish, then use the sync shortcut.", true);
+            finishNotice("review", "Finish the open browser edit before syncing.");
             return;
         }
         closeChoice();
@@ -442,13 +451,22 @@
                 feedback(`Synced ${name}.`);
                 window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`Synced ${name}.`}}));
                 await refresh();
+                finishNotice("success", `Tabs synced: ${shortName(name)}.`);
                 return;
             }
             feedback("No linked browser window found. Open or select a saved browser in the extension, then try again.");
+            finishNotice("review", "Choose a sync destination in the browser extension.");
         } catch (error) {
             feedback(String(error).replace(/^Error:\s*/i, ""), true);
+            finishNotice("error", "Couldn’t sync tabs. Open Window Warp for details.");
         } finally {
             hotkeySyncing = false;
+            if (queuedHotkeyNotice !== undefined) {
+                const next = queuedHotkeyNotice;
+                queuedHotkeyNotice = undefined;
+                window.dispatchEvent(new window.CustomEvent("warp-browser-sync-request", {detail:{noticeId:next}}));
+                return;
+            }
         }
         await refresh();
         const target=list.querySelector('[data-action="sync"]') || document.querySelector("#saved-browsers-heading");

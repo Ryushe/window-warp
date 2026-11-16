@@ -185,6 +185,10 @@ struct Request {
     #[serde(default)]
     supports_focus: bool,
     #[serde(default)]
+    supports_targeted_snapshot: bool,
+    #[serde(default)]
+    open_guard: bool,
+    #[serde(default)]
     expected_destination_id: Option<String>,
 }
 #[derive(Clone)]
@@ -228,6 +232,10 @@ struct State {
     snapshots: Vec<Snapshot>,
     connections: Vec<Connection>,
     request_id: String,
+    request_target: Option<String>,
+    request_window: Option<i64>,
+    request_unsupported: bool,
+    request_blocked: bool,
     awaiting: HashSet<String>,
     requested: HashSet<String>,
     prepared: HashMap<String, PreparedExtension>,
@@ -528,7 +536,7 @@ impl Bridge {
         Ok(())
     }
     fn request_snapshots(&self, timeout: Duration, discover: bool) {
-        self.request_snapshots_cancellable(timeout, discover, None);
+        self.request_snapshots_cancellable(timeout, discover, None, None);
     }
 
     fn request_snapshots_cancellable(
@@ -536,6 +544,7 @@ impl Bridge {
         timeout: Duration,
         discover: bool,
         cancelled: Option<&AtomicBool>,
+        target: Option<(&str, i64)>,
     ) {
         if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return;
@@ -554,11 +563,20 @@ impl Bridge {
             state.awaiting = state
                 .connections
                 .iter()
-                .filter(|c| c.updated.elapsed() < Duration::from_secs(15))
+                .filter(|c| {
+                    c.updated.elapsed() < Duration::from_secs(15)
+                        && target.is_none_or(|(id, _)| c.client_id == id)
+                })
                 .map(|c| c.client_id.clone())
                 .collect();
             state.snapshots.clear();
+            state.request_target = target.map(|(id, _)| id.to_owned());
+            state.request_window = target.map(|(_, window)| window);
+            state.request_unsupported = false;
+            state.request_blocked = false;
             if state.awaiting.is_empty() && !discover {
+                state.request_target = None;
+                state.request_window = None;
                 return;
             }
             // A browser background process may wake after the request starts.
@@ -566,7 +584,7 @@ impl Bridge {
             // never requesting tabs merely because a client connects.
             // Keep the original short discovery window for additional browser
             // profiles; after that, return as soon as an idle client responds.
-            let discovery_until = (discover && state.awaiting.is_empty())
+            let discovery_until = (target.is_none() && discover && state.awaiting.is_empty())
                 .then(|| Instant::now() + timeout.min(Duration::from_secs(8)));
             state.requested = state.awaiting.clone();
             state.request_id = uuid::Uuid::new_v4().simple().to_string();
@@ -589,7 +607,21 @@ impl Bridge {
             {
                 break;
             }
-            if state.awaiting.is_empty()
+            if state.request_unsupported {
+                break;
+            }
+            if target.is_some_and(|(id, _)| {
+                state.requested.contains(id)
+                    && !state.awaiting.contains(id)
+                    && state
+                        .snapshots
+                        .iter()
+                        .any(|snapshot| snapshot.client_id == id)
+            }) {
+                break;
+            }
+            if target.is_none()
+                && state.awaiting.is_empty()
                 && (!discover
                     || (!state.snapshots.is_empty()
                         && discovery_until.is_none_or(|until| Instant::now() >= until)))
@@ -600,6 +632,8 @@ impl Bridge {
         if let Ok(mut state) = self.state.lock() {
             if state.request_id == request_id {
                 state.request_id.clear();
+                state.request_target = None;
+                state.request_window = None;
                 state.awaiting.clear();
                 state.requested.clear();
             }
@@ -635,7 +669,7 @@ impl Bridge {
             .map(|state| snapshot_wait(&state, false))
             .unwrap_or(Duration::from_secs(8))
             .min(deadline.saturating_duration_since(Instant::now()));
-        self.request_snapshots_cancellable(timeout, false, Some(cancelled));
+        self.request_snapshots_cancellable(timeout, false, Some(cancelled), None);
         CapturedSnapshots(
             self.state
                 .lock()
@@ -646,6 +680,32 @@ impl Bridge {
 
     pub fn capture_snapshots(&self) -> CapturedSnapshots {
         self.capture_snapshots_with_discovery(false, false)
+    }
+    fn capture_snapshots_for_client(
+        &self,
+        client_id: &str,
+        window_id: i64,
+    ) -> Result<CapturedSnapshots, String> {
+        let Ok(_guard) = self.snapshot_request.lock() else {
+            return Err("Could not request browser tabs. Try again.".into());
+        };
+        let timeout = self
+            .state
+            .lock()
+            .ok()
+            .map(|state| snapshot_wait(&state, true))
+            .unwrap_or(Duration::from_secs(8));
+        self.request_snapshots_cancellable(timeout, true, None, Some((client_id, window_id)));
+        let state = self.state.lock().map_err(|error| error.to_string())?;
+        if state.request_unsupported {
+            return Err(
+                "Update or reload the Window Warp browser extension, then try again.".into(),
+            );
+        }
+        if state.request_blocked {
+            return Err("Review the opened tabs and choose their sync destination in the browser extension, then try again.".into());
+        }
+        Ok(CapturedSnapshots(state.snapshots.clone()))
     }
     pub(crate) fn with_current_destination<T>(
         &self,
@@ -2078,6 +2138,10 @@ pub fn set_bridge_enabled(app: AppHandle, enabled: bool) -> Result<BridgeInfo, S
             state.connections.clear();
             state.live_destinations.clear();
             state.request_id.clear();
+            state.request_target = None;
+            state.request_window = None;
+            state.request_unsupported = false;
+            state.request_blocked = false;
             state.awaiting.clear();
             state.requested.clear();
             state.config.enabled = false;
@@ -3564,14 +3628,23 @@ fn handle(
             return Ok(serde_json::json!({"live":request.live}));
         }
         if request.action == "poll" {
-            let request_id = pending_snapshot_request(&mut state, &client_id);
+            let request_id = pending_snapshot_for_poll(
+                &mut state,
+                &client_id,
+                request.supports_targeted_snapshot,
+            );
+            let request_window = if request_id.is_empty() {
+                None
+            } else {
+                state.request_window
+            };
             let focus = state
                 .focus_pending
                 .get(&client_id)
                 .cloned()
                 .unwrap_or_default();
             return Ok(
-                serde_json::json!({"live":client_live(&state, &client_id),"sessionKnown":state.config.live_clients.contains_key(&client_id),"previousClientKnown":state.config.live_clients.contains_key(&base_client_id),"requestId":request_id,"extensionVersion":update_version(&state, &request),"focusCommands":focus}),
+                serde_json::json!({"live":client_live(&state, &client_id),"sessionKnown":state.config.live_clients.contains_key(&client_id),"previousClientKnown":state.config.live_clients.contains_key(&base_client_id),"requestId":request_id,"requestWindowId":request_window,"extensionVersion":update_version(&state, &request),"focusCommands":focus}),
             );
         }
         if request.action == "operation-status" {
@@ -3760,6 +3833,9 @@ fn handle(
             updated: Instant::now(),
         });
         if request.request_id == state.request_id {
+            if state.request_target.as_deref() == Some(client_id.as_str()) && request.open_guard {
+                state.request_blocked = true;
+            }
             state.awaiting.remove(&client_id);
         }
     }
@@ -3962,7 +4038,12 @@ fn record_focus_result(
     Ok(())
 }
 fn pending_snapshot_request(state: &mut State, client_id: &str) -> String {
-    if state.request_id.is_empty() {
+    if state.request_id.is_empty()
+        || state
+            .request_target
+            .as_deref()
+            .is_some_and(|target| target != client_id)
+    {
         return String::new();
     }
     if state.requested.insert(client_id.to_string()) {
@@ -3973,6 +4054,20 @@ fn pending_snapshot_request(state: &mut State, client_id: &str) -> String {
     } else {
         String::new()
     }
+}
+fn pending_snapshot_for_poll(
+    state: &mut State,
+    client_id: &str,
+    supports_targeted: bool,
+) -> String {
+    if !state.request_id.is_empty()
+        && state.request_target.as_deref() == Some(client_id)
+        && !supports_targeted
+    {
+        state.request_unsupported = true;
+        return String::new();
+    }
+    pending_snapshot_request(state, client_id)
 }
 fn accepts_snapshot(state: &State, request: &Request, client_id: &str) -> bool {
     request.explicit
@@ -4399,6 +4494,8 @@ fn assign_browser(
         operation_id: String::new(),
         make_current: None,
         supports_focus: false,
+        supports_targeted_snapshot: false,
+        open_guard: false,
         expected_destination_id: None,
     };
     let mut browser = browser_from(&request, window, item.browser.as_ref());
@@ -5035,7 +5132,7 @@ fn apply_owned_snapshot(
 pub async fn sync_last_linked_browser(app: AppHandle) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let runtime = app.state::<crate::Runtime>();
-        let (binding, item_revision, destination_version, generation) = {
+        let (binding, destination_name, item_revision, destination_version, generation) = {
             let _guard = runtime.workspace_io.lock().map_err(|e| e.to_string())?;
             let bridge = app.state::<Bridge>();
             let state = bridge.state.lock().map_err(|e| e.to_string())?;
@@ -5051,12 +5148,15 @@ pub async fn sync_last_linked_browser(app: AppHandle) -> Result<Option<String>, 
             let (Some(item), None) = (items.next(), items.next()) else { return Ok(None) };
             let version = destination_revision(&state.config, &binding.destination_id)?
                 .ok_or("The linked browser destination is no longer available.")?;
-            (binding, revision(item)?, version, state.ownership_generation)
+            (binding, profile.name.clone(), revision(item)?, version, state.ownership_generation)
         };
         let bridge = app.state::<Bridge>();
-        let snapshots = bridge.capture_snapshots_with_discovery(true, true);
+        let snapshots = bridge.capture_snapshots_for_client(&binding.client_id, binding.window_id)?;
         let Some(snapshot) = snapshot_for_binding(&snapshots.0, &binding) else {
-            return Err("The last linked browser window is unavailable. Open it, or choose a browser to sync below.".into());
+            if snapshots.0.iter().any(|snapshot| snapshot.client_id == binding.client_id) {
+                return Err(format!("The window linked to “{destination_name}” is no longer available. Open that saved group in the browser extension to link the current window, then try again."));
+            }
+            return Err("The linked browser did not respond. Make sure it is open and the Window Warp extension is connected, then try again.".into());
         };
         let request = Request {
             action: "sync-current".into(), browser: snapshot.browser,
@@ -5067,6 +5167,7 @@ pub async fn sync_last_linked_browser(app: AppHandle) -> Result<Option<String>, 
             item_index: None, window_id: Some(binding.window_id), name: String::new(),
             saved_browser_id: String::new(), expected_revision: item_revision,
             operation_id: String::new(), make_current: None, supports_focus: false,
+            supports_targeted_snapshot: true, open_guard: false,
             expected_destination_id: Some(destination_version),
         };
         let result = sync_current_from_extension(&app, &request, &binding.client_id, Some(generation))?;
@@ -6819,6 +6920,75 @@ mod tests {
         ));
         let second = test_browser_binding("other", "session", 2, "other-saved", &saved);
         assert!(!is_latest_link(&[first, second], "fixture", "session", 1));
+    }
+
+    #[test]
+    fn targeted_snapshot_waits_for_the_linked_browser_not_another_profile() {
+        let bridge = Arc::new(Bridge::default());
+        {
+            let mut state = bridge.state.lock().unwrap();
+            state.running = Some(Arc::new(AtomicBool::new(true)));
+            state.connections.push(Connection {
+                client_id: "other".into(),
+                session_id: "other-session".into(),
+                browser: BrowserKind::Chromium,
+                updated: Instant::now(),
+                supports_focus: false,
+            });
+        }
+        let worker = bridge.clone();
+        let (sent, done) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            worker.request_snapshots_cancellable(
+                Duration::from_secs(2),
+                true,
+                None,
+                Some(("fixture", 1)),
+            );
+            sent.send(()).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let mut state = bridge.state.lock().unwrap();
+            if !state.request_id.is_empty() {
+                assert!(pending_snapshot_request(&mut state, "other").is_empty());
+                assert!(!pending_snapshot_request(&mut state, "fixture").is_empty());
+                break;
+            }
+            drop(state);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done.recv_timeout(Duration::from_millis(200)).is_err());
+        {
+            let mut state = bridge.state.lock().unwrap();
+            state.snapshots.push(snapshot());
+            state.awaiting.remove("fixture");
+        }
+        done.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread.join().unwrap();
+        let state = bridge.state.lock().unwrap();
+        assert!(state.request_target.is_none());
+        assert_eq!(state.snapshots[0].client_id, "fixture");
+    }
+
+    #[test]
+    fn targeted_request_requires_a_capable_extension() {
+        let mut state = State::default();
+        state.request_id = "request".into();
+        state.request_target = Some("fixture".into());
+        state.request_window = Some(7);
+        assert!(pending_snapshot_for_poll(&mut state, "other", false).is_empty());
+        assert!(!state.request_unsupported);
+        assert!(pending_snapshot_for_poll(&mut state, "fixture", false).is_empty());
+        assert!(state.request_unsupported);
+        assert!(!state.awaiting.contains("fixture"));
+        state.request_unsupported = false;
+        assert_eq!(
+            pending_snapshot_for_poll(&mut state, "fixture", true),
+            "request"
+        );
+        assert!(state.awaiting.contains("fixture"));
     }
 
     #[test]

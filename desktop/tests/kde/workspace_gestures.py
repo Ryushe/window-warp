@@ -220,6 +220,16 @@ with tempfile.TemporaryDirectory(prefix="warp-workspace-gestures-") as temporary
             step = "single press opens workspace capture review"
             tap(37)
             wait(lambda: evaluate("return !document.querySelector('#workspace-hotkey-choice').hidden"), "single-press workspace capture review")
+            wait(lambda: (notice if (notice := invoke("current_sync_notice")) and notice["phase"] == "review" else None), "workspace review notice")
+            wait(lambda: visible("sync-status"), "visible workspace review notice")
+            status_frame = json.loads(subprocess.check_output([
+                sys.executable, str(Path(__file__).with_name("pointer_probe.py")), "--sync-status"
+            ], text=True))
+            frame = status_frame["frame"]
+            assert frame and 250 <= frame["width"] <= 600 and 50 <= frame["height"] <= 200, status_frame
+            assert not status_frame["focused"], "The sync notice must not steal focus"
+            report["syncNoticeFrame"] = frame
+            checks.append("workspace review shows a compact non-focusing sync notice")
             evaluate("document.querySelector('#workspace-hotkey-cancel').click(); document.querySelector('#show-shortcuts').click(); return true")
             wait(lambda: evaluate("return document.querySelector('#workspace-hotkey-choice').hidden"), "capture review closes")
             step = "double press opens browser sync after second release"
@@ -230,6 +240,8 @@ with tempfile.TemporaryDirectory(prefix="warp-workspace-gestures-") as temporary
             assert evaluate("return document.querySelector('#workspaces-page').hidden"), "Double press must wait for its second release"
             keys.release()
             wait(lambda: evaluate("return !document.querySelector('#workspaces-page').hidden && !document.querySelector('#workspace-library').hidden && document.activeElement?.id === 'saved-browsers-heading'"), "double-press browser sync")
+            wait(lambda: (notice if (notice := invoke("current_sync_notice")) and notice["phase"] in ("review", "error") else None), "browser sync result notice")
+            wait(lambda: visible("sync-status"), "visible browser sync result")
             checks.append("single sync opens workspace review; double sync waits for release and opens browser sync")
 
             step = "pause cancels a pending sync press"

@@ -10,7 +10,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 function event() { return {listeners:[],addListener(fn){this.listeners.push(fn);}}; }
 async function fixture(firefox = false, {installType = "development", version = "0.1.1", marker = "fixture-installation", initialData = {}, sessionData = null, uuidValue = "fixture", onSet = null, onGet = null, waitForPoll = true} = {}) {
     const data = {enabled:true,pairing:"43871:0123456789abcdef0123456789abcdef",profilePath:"/profiles/work",profileName:"Work",clientId:"fixture",...initialData};
-    const calls = [], wireCalls = [], activated = [], timers = new Map(); let nextTimer = 0, windowReads = 0, reloads = 0, alarm = null, pollBlock = null, liveBlock = null, manualBlock = null, challengeBlock = null;
+    const calls = [], wireCalls = [], activated = [], timers = new Map(); let nextTimer = 0, windowReads = 0, allWindowReads = 0, targetedWindowReads = 0, reloads = 0, alarm = null, pollBlock = null, liveBlock = null, manualBlock = null, challengeBlock = null;
     const server = {live:false,requestId:"", behavior:"normal", key:"0123456789abcdef0123456789abcdef"};
     const challenges = new Map();
     const aad = (direction, client, challenge, iv = "") => Buffer.from(`window-warp/bridge/v1/${direction}/${client}/${challenge}${iv ? `/${iv}` : ""}`);
@@ -25,10 +25,10 @@ async function fixture(firefox = false, {installType = "development", version = 
     const respond = value => new Response(JSON.stringify(value),{headers:{"Content-Type":"application/json"}});
     const api = {
         storage:{local:{async get(keys){if(onGet) await onGet(keys);return {...data};},async set(values){if(onSet) await onSet(values);Object.assign(data,values);}},onChanged:event()},
-        windows:{async getAll(options={}){if(options.populate) windowReads++; const windows=[
+        windows:{async getAll(options={}){if(options.populate) { windowReads++; allWindowReads++; } const windows=[
             {id:7,incognito:false,left:10,top:20,width:800,height:600,tabs:[{id:71,active:true,url:"https://one.test/",title:"One"},{id:72,active:false,url:"https://two.test/",title:"Two"}]},
             {id:8,incognito:true,tabs:[{id:81,active:true,url:"https://private.test/",title:"Private"}]}
-        ]; return options.populate ? windows : windows.map(({tabs,...window})=>window);},onRemoved:event(),onFocusChanged:event()},
+        ]; return options.populate ? windows : windows.map(({tabs,...window})=>window);},async get(id,options={}){if(options.populate) { windowReads++; targetedWindowReads++; } if(id!==7) throw new Error("Missing window"); const window={id:7,incognito:false,left:10,top:20,width:800,height:600,tabs:[{id:71,active:true,url:"https://one.test/",title:"One"},{id:72,active:false,url:"https://two.test/",title:"Two"}]}; if(options.populate)return window; const {tabs,...rest}=window;return rest;},onRemoved:event(),onFocusChanged:event()},
         tabs:{async update(id,options){activated.push({id,options});},onCreated:event(),onRemoved:event(),onUpdated:event(),onActivated:event()},
         runtime:{getURL:part=>(firefox ? "moz-extension://fixture/" : "chrome-extension://fixture/") + part,getManifest:()=>({version}),reload:()=>{reloads++;},onStartup:event(),onInstalled:event(),onMessage:event()},
         management:{async getSelf(){return {installType};}},
@@ -77,7 +77,7 @@ async function fixture(firefox = false, {installType = "development", version = 
     if (waitForPoll) await initialPoll;
     const send = (action,options) => new Promise(resolve => api.runtime.onMessage.listeners[0]({action,options},null,resolve));
     const runTimer = async () => {const [id,fn]=timers.entries().next().value; timers.delete(id); await fn(); await tick();};
-    return {api,data,calls,wireCalls,activated,server,send,runTimer,waitInitialPoll:()=>initialPoll,clearTimers(){timers.clear();},blockPoll(){let release;const promise=new Promise(resolve=>{release=resolve;});pollBlock={promise,release};},releasePoll(){const blocked=pollBlock;pollBlock=null;blocked.release();},blockLive(){let release;const promise=new Promise(resolve=>{release=resolve;});liveBlock={promise,release};},releaseLive(){const blocked=liveBlock;liveBlock=null;blocked.release();},blockManual(){let release;const promise=new Promise(resolve=>{release=resolve;});manualBlock={promise,release};},releaseManual(){const blocked=manualBlock;manualBlock=null;blocked.release();},blockChallenge(remaining){let release;const promise=new Promise(resolve=>{release=resolve;});challengeBlock={promise,release,remaining,waiting:false};},releaseChallenge(){const blocked=challengeBlock;challengeBlock=null;blocked.release();},get challengeWaiting(){return !!challengeBlock?.waiting;},get alarm(){return alarm;},get windowReads(){return windowReads;},get reloads(){return reloads;}};
+    return {api,data,calls,wireCalls,activated,server,send,runTimer,waitInitialPoll:()=>initialPoll,clearTimers(){timers.clear();},blockPoll(){let release;const promise=new Promise(resolve=>{release=resolve;});pollBlock={promise,release};},releasePoll(){const blocked=pollBlock;pollBlock=null;blocked.release();},blockLive(){let release;const promise=new Promise(resolve=>{release=resolve;});liveBlock={promise,release};},releaseLive(){const blocked=liveBlock;liveBlock=null;blocked.release();},blockManual(){let release;const promise=new Promise(resolve=>{release=resolve;});manualBlock={promise,release};},releaseManual(){const blocked=manualBlock;manualBlock=null;blocked.release();},blockChallenge(remaining){let release;const promise=new Promise(resolve=>{release=resolve;});challengeBlock={promise,release,remaining,waiting:false};},releaseChallenge(){const blocked=challengeBlock;challengeBlock=null;blocked.release();},get challengeWaiting(){return !!challengeBlock?.waiting;},get alarm(){return alarm;},get windowReads(){return windowReads;},get allWindowReads(){return allWindowReads;},get targetedWindowReads(){return targetedWindowReads;},get reloads(){return reloads;}};
 }
 for (const firefox of [false,true]) {
     test(`${firefox ? "Firefox" : "Chromium"} selects only the requested matching browser tab`, async () => {
@@ -177,6 +177,27 @@ test("Firefox alarm wakes an idle extension for an on-demand tab request", async
     e.api.storage.onChanged.listeners[0]({enabled:{newValue:false}});
     await tick();
     assert.equal(e.alarm,null,"disconnecting stops periodic wake-ups");
+});
+test("a targeted shortcut request reads only its linked browser window", async () => {
+    const e=await fixture(true);
+    e.server.requestId="targeted"; e.server.requestWindowId=7;
+    await e.api.alarms.onAlarm.listeners[0]({name:"connection"});
+    const poll=e.calls.filter(call=>call.body.action==="poll").at(-1).body;
+    const captured=e.calls.filter(call=>call.body.action==="snapshot").at(-1).body;
+    assert.equal(poll.supportsTargetedSnapshot,true);
+    assert.equal(e.allWindowReads,0);
+    assert.equal(e.targetedWindowReads,1);
+    assert.deepEqual(captured.windows.map(window=>window.id),[7]);
+    assert.equal(captured.windowId,7);
+});
+test("a guarded browser reports review needed without reading its tabs", async () => {
+    const e=await fixture(true,{initialData:{openHereGuard:{id:"guard",sessionId:"old",windowId:7}}});
+    e.server.requestId="guarded"; e.server.requestWindowId=7;
+    await e.api.alarms.onAlarm.listeners[0]({name:"connection"});
+    const captured=e.calls.filter(call=>call.body.action==="snapshot").at(-1).body;
+    assert.equal(captured.openGuard,true);
+    assert.deepEqual(captured.windows,[]);
+    assert.equal(e.windowReads,0);
 });
 test("an alarm waits for an already-running poll before the event page can sleep", async () => {
     const e=await fixture(true);

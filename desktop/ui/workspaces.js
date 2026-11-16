@@ -34,10 +34,11 @@
     let pendingDraftAction = null;
     let pendingDraftCancel = null;
     let replacingSaved = false;
+    let draftNoticeId = null;
     let currentCapture = null;
     let latestCaptureId = 0;
     let queuedWorkspaceRequests = [];
-    let queuedBrowserSync = false;
+    let queuedBrowserSync = null;
     const queuedEditRequests = [];
     let browserUpdatePending = false;
     let browserUpdateSequence = 0;
@@ -60,6 +61,12 @@
     const pendingSavedTabRefreshes = new Map();
     const clone = value => JSON.parse(JSON.stringify(value));
     const errorText = error => String(error?.message || error).replace(/^Error:\s*/i, "");
+    const finishShortcutNotice = (id, phase, message) => {
+        if (id) {
+            native.core.invoke("finish_sync_notice", {id, phase, message:message.slice(0, 200)}).catch(() => {});
+        }
+    };
+    const shortSyncName = name => { const chars=Array.from(name); return chars.length > 48 ? `${chars.slice(0,47).join("")}…` : name; };
     const profilePathKey = path => {
         const normalized = String(path || "").replace(/\\/g, "/").replace(/\/+$/, "");
         return /^[a-z]:\//i.test(normalized) || normalized.startsWith("//") ? normalized.toLowerCase() : normalized;
@@ -452,6 +459,7 @@
         const profile = store?.profiles.find(item => item.id === id);
         if (!profile) { inlineStatus("#workspace-status", "That workspace is no longer available.", true); return; }
         const interruptedSync = !!currentCapture?.autoCandidate;
+        if (interruptedSync) finishShortcutNotice(currentCapture.noticeId, "review", "Finish editing before syncing the workspace.");
         currentCapture = null;
         openDraft(clone(profile), id);
         if (interruptedSync) inlineStatus("#workspace-editor-status", "Workspace sync was not saved because an edit is in progress. Finish it and try again.", true);
@@ -517,8 +525,9 @@
             } else if (queuedEditRequests.length) {
                 receiveWorkspaceRequest(queuedEditRequests.shift());
             } else if (queuedBrowserSync) {
-                queuedBrowserSync = false;
-                receiveWorkspaceRequest({action:"sync-browser"});
+                const request = queuedBrowserSync;
+                queuedBrowserSync = null;
+                receiveWorkspaceRequest(request);
             } else if (pendingTabRefresh && draft) {
                 pendingTabRefresh = false;
                 refreshDraftTabs();
@@ -853,6 +862,7 @@
         }
     }
     function openDraft(profile, id = "", replaceSaved = false) {
+        draftNoticeId = null;
         if (selectingWorkspaceItems) clearWorkspaceSelection();
         closeWindowList();
         draftCaptures.clear(); saveAfterCapture = false;
@@ -1444,6 +1454,8 @@
     function finishHotkeyChoice(mode, targetId = null, focus = true) {
         if (!pendingCapture) return;
         const capture = pendingCapture;
+        const noticeId = currentCapture?.noticeId;
+        if (mode === "new") finishShortcutNotice(currentCapture?.noticeId, "review", "Name and save the new workspace in Window Warp.");
         const target = store.profiles.find(p => p.id === (targetId ?? select("#workspace-hotkey-target").value));
         if (mode !== "new" && !target) { inlineStatus("#workspace-hotkey-status", "Select a workspace to update.", true); return; }
         if (mode !== "new" && pendingSavedTabRefreshes.has(target.id)) { inlineStatus("#workspace-hotkey-status", "Updating URLs for this workspace. Try again when it finishes.", true); return; }
@@ -1454,6 +1466,7 @@
             if (target && mode === "update") profile.name = target.name;
             if (mode === "update") keepKnownBrowserTabs(profile, target);
             openDraft(profile, mode === "new" ? "" : target.id, mode !== "new");
+            if (mode !== "new") draftNoticeId = noticeId;
             currentCapture.draftJob = beginDraftCapture(profile, currentCapture.id);
             if (focus) focusWhenReady(() => { if (workspaceSurface === "editor") select("#workspace-name").focus(); });
             return;
@@ -1464,6 +1477,7 @@
         pendingCapture = null;
         select("#workspace-hotkey-choice").hidden = true;
         openDraft(profile, mode === "new" ? "" : target.id, mode !== "new");
+        if (mode !== "new") draftNoticeId = noticeId;
         currentCapture = null;
         if (mode === "urls") {
             pendingTabRefresh = true;
@@ -1556,8 +1570,8 @@
     windowListButton.addEventListener("keydown", dismissWindowList);
     addWindowMenu.addEventListener("keydown", dismissWindowList);
     addWindowButton.addEventListener("keydown", dismissWindowList);
-    select("#workspace-hotkey-cancel").addEventListener("click", () => { pendingCapture = null; currentCapture = null; displayWorkspaceSurface("library"); select("#capture-workspace").focus({preventScroll:true}); });
-    select("#workspace-capture-cancel").addEventListener("click", () => { pendingCapture = null; currentCapture = null; select("#workspace-capture-pending").hidden = true; displayWorkspaceSurface(draft ? "editor" : "library"); });
+    select("#workspace-hotkey-cancel").addEventListener("click", () => { finishShortcutNotice(currentCapture?.noticeId, "review", "Workspace sync canceled."); pendingCapture = null; currentCapture = null; displayWorkspaceSurface("library"); select("#capture-workspace").focus({preventScroll:true}); });
+    select("#workspace-capture-cancel").addEventListener("click", () => { finishShortcutNotice(currentCapture?.noticeId, "review", "Workspace sync canceled."); pendingCapture = null; currentCapture = null; select("#workspace-capture-pending").hidden = true; displayWorkspaceSurface(draft ? "editor" : "library"); });
     function capture(id = "", confirmed = false) {
         if (draft && !confirmed) { replaceDraft(() => capture(id, true)); return; }
         currentCapture = null;
@@ -1677,7 +1691,11 @@
                 profile.id = editingId; next.profiles[index] = profile;
             } else next.profiles.push(profile);
             await persist(next);
-            if (editingId && replacingSaved) window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`Synced workspace ${profile.name}.`}}));
+            if (editingId && replacingSaved) {
+                finishShortcutNotice(draftNoticeId, "success", `Workspace synced: ${shortSyncName(profile.name)}.`);
+                window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`Synced workspace ${profile.name}.`}}));
+            }
+            draftNoticeId = null;
             draft = null;
             pendingDraftAction = null;
             select("#workspace-recapture").hidden = true;
@@ -1687,7 +1705,7 @@
             if (savedCard) { const status = savedCard.querySelector(".workspace-card-status"); status.hidden = false; status.textContent = "Saved."; }
             const action = afterSaveAction; afterSaveAction = null;
             if (action) { savedId = null; action(); }
-        }, error => { afterSaveAction = null; inlineStatus("#workspace-save-status", String(error), true); }).then(() => {
+        }, error => { afterSaveAction = null; finishShortcutNotice(draftNoticeId, "error", "Couldn’t save the workspace. Check Window Warp for details."); inlineStatus("#workspace-save-status", String(error), true); }).then(() => {
             if (savedId) focusWhenReady(() => (savedWorkspaceCard(savedId)?.querySelector(".workspace-preview-toggle") || select("#capture-workspace")).focus());
         });
     }
@@ -1702,7 +1720,7 @@
     });
     select("#workspace-replace-cancel").addEventListener("click", () => { select("#workspace-replace-saved").hidden = true; });
     select("#workspace-replace-confirm").addEventListener("click", () => { select("#workspace-replace-saved").hidden = true; saveWorkspace(); });
-    select("#discard-workspace").addEventListener("click", () => { draft = null; draftCaptures.clear(); saveAfterCapture = false; afterSaveAction = null; currentCapture = null; pendingCapture = null; pendingDraftAction = null; select("#workspace-tabs-loading").hidden = true; select("#workspace-recapture").hidden = true; displayWorkspaceSurface("library"); controls(); refreshBrowserUpdate(); select("#capture-workspace").focus({preventScroll:true}); });
+    select("#discard-workspace").addEventListener("click", () => { draft = null; draftNoticeId = null; draftCaptures.clear(); saveAfterCapture = false; afterSaveAction = null; currentCapture = null; pendingCapture = null; pendingDraftAction = null; select("#workspace-tabs-loading").hidden = true; select("#workspace-recapture").hidden = true; displayWorkspaceSurface("library"); controls(); refreshBrowserUpdate(); select("#capture-workspace").focus({preventScroll:true}); });
     select("#workspace-keep-draft").addEventListener("click", () => { const cancel = pendingDraftCancel; pendingDraftAction = null; pendingDraftCancel = null; select("#workspace-recapture").hidden = true; cancel?.(); if (draft) { displayWorkspaceSurface("editor"); select("#workspace-name").focus(); } });
     select("#workspace-recapture-confirm").addEventListener("click", () => {
         const action = pendingDraftAction;
@@ -1739,6 +1757,7 @@
         showPage("settings");
     });
     function showCaptureChoices() {
+        finishShortcutNotice(currentCapture?.noticeId, "review", "Choose a workspace to review in Window Warp.");
         select("#workspace-capture-pending").hidden = true;
         const picker = select("#workspace-hotkey-target");
         picker.replaceChildren();
@@ -1771,7 +1790,7 @@
         else if (["update-workspace", "workspace-capture-failed"].includes(request.action)) inlineStatus("#workspace-status", "");
         if (working) {
             if (request.action === "sync-browser") {
-                queuedBrowserSync = true;
+                queuedBrowserSync = request;
                 inlineStatus("#workspace-status", "Browser sync will start after the current operation finishes.");
             }
             if (["edit-workspace", "edit-saved-browser"].includes(request.action)) {
@@ -1804,10 +1823,11 @@
             if (request.action === "sync-browser") {
                 if (selectingWorkspaceItems) {
                     inlineStatus("#workspace-status", "Finish selecting items before syncing a browser.", true);
+                    finishShortcutNotice(request.noticeId, "review", "Finish selecting items before syncing tabs.");
                     return;
                 }
                 displayWorkspaceSurface("library");
-                focusWhenReady(() => window.dispatchEvent(new window.CustomEvent("warp-browser-sync-request")));
+                focusWhenReady(() => window.dispatchEvent(new window.CustomEvent("warp-browser-sync-request", {detail:{noticeId:request.noticeId}})));
                 return;
             }
             if (request.action === "edit-workspace" || request.action === "edit-saved-browser") {
@@ -1831,9 +1851,10 @@
                 latestCaptureId = request.captureId;
                 for (const job of [...draftCaptures]) if (job.captureId) finishDraftCapture(job, null, "Capture interrupted");
                 const hadDraft = !!draft;
-                currentCapture = {id:request.captureId, pending:true, choice:null, awaitingReplacement:false};
+                currentCapture = {id:request.captureId, noticeId:request.noticeId, pending:true, choice:null, awaitingReplacement:false};
                 pendingCapture = request.capture;
                 if (hadDraft) {
+                    finishShortcutNotice(request.noticeId, "review", "Finish the open workspace draft before syncing.");
                     currentCapture.awaitingReplacement = true;
                     const id = request.captureId;
                     replaceDraft(() => perform(async () => {
@@ -1865,6 +1886,7 @@
                 }
                 if (currentCapture.autoCandidate) {
                     if (draft || selectingWorkspaceItems) {
+                        finishShortcutNotice(currentCapture.noticeId, "review", "Finish editing before syncing the workspace.");
                         currentCapture = null; pendingCapture = null;
                         select("#workspace-capture-pending").hidden = true;
                         inlineStatus(draft ? "#workspace-editor-status" : "#workspace-status", "Workspace sync was not saved because an edit is in progress. Finish it and try again.", true);
@@ -1887,12 +1909,14 @@
                             store = next;
                             render();
                             await refreshWorkspaceLocations();
+                            finishShortcutNotice(currentCapture.noticeId, "success", `Workspace synced: ${shortSyncName(candidate.profile.name)}.`);
                             currentCapture = null; pendingCapture = null;
                             select("#workspace-capture-pending").hidden = true;
                             displayWorkspaceSurface("library");
                             inlineStatus("#workspace-status", `Synced workspace ${candidate.profile.name}.`);
                             window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`Synced workspace ${candidate.profile.name}.`}}));
                         } catch (error) {
+                            finishShortcutNotice(currentCapture?.noticeId, "error", "Workspace sync failed. Review it in Window Warp.");
                             showCaptureChoices();
                             inlineStatus("#workspace-hotkey-status", `Could not sync automatically: ${errorText(error)} Review and try again.`, true);
                         }
@@ -1917,6 +1941,9 @@
             pendingCapture = request.capture;
             if (!store.profiles.length) { finishHotkeyChoice("new"); return; }
             showCaptureChoices();
+        }, error => {
+            finishShortcutNotice(request.noticeId, "error", "Sync couldn’t start. Open Window Warp for details.");
+            say(String(error), true);
         });
     }
     window.addEventListener("warp-workspace-request", event => receiveWorkspaceRequest(event.detail));

@@ -196,7 +196,12 @@ async function snapshotRequest(action, options) {
         } : null;
         const result = await secureSnapshot(token, async () => {
             const sessionId = await browserSessionId();
-            const open = ["poll", "status", "link-current", "forget-window", "disconnect", "set-live", "create-workspace", "open-workspaces", "get-saved-tabs", "get-workspace-items", "rename-saved-browser", "edit-saved-browser", "edit-workspace", "delete-saved-browser", "delete-workspace", "open-saved-browser", "open-workspace", "operation-status", "focus-result"].includes(action) ? [] : await api.windows.getAll({populate:true, windowTypes:["normal"]});
+            let open;
+            if ((settings.openHereGuard && action === "snapshot") || ["poll", "status", "link-current", "forget-window", "disconnect", "set-live", "create-workspace", "open-workspaces", "get-saved-tabs", "get-workspace-items", "rename-saved-browser", "edit-saved-browser", "edit-workspace", "delete-saved-browser", "delete-workspace", "open-saved-browser", "open-workspace", "operation-status", "focus-result"].includes(action)) open = [];
+            else if (action === "snapshot" && Number.isInteger(options.windowId)) {
+                try { open = [await api.windows.get(options.windowId, {populate:true})]; }
+                catch { open = []; }
+            } else open = await api.windows.getAll({populate:true, windowTypes:["normal"]});
             // A closed window may be restored under a different ID even in the
             // same session. Quarantine all tabs until the user reviews recovery.
             const windows = open.filter(window => !window.incognito && !closingWindows.has(window.id)
@@ -214,7 +219,7 @@ async function snapshotRequest(action, options) {
                 } catch { /* A closed or unavailable window has no inferred destination. */ }
             }
             const safeOptions = {...options}; delete safeOptions.token; delete safeOptions.action; delete safeOptions.windows; delete safeOptions.sessionId; delete safeOptions.restoreFromLocal; delete safeOptions.resumeGuardId; delete safeOptions.reconcileOff;
-            return {action, clientId, sessionId, installationId:await managedInstallation(), browser:firefox ? "firefox" : "chromium", supportsFocus:true, profilePath:open.length ? settings.profilePath || "" : "", profileName:open.length ? settings.profileName || "" : "", windows, ...safeOptions};
+            return {action, clientId, sessionId, installationId:await managedInstallation(), browser:firefox ? "firefox" : "chromium", supportsFocus:true, supportsTargetedSnapshot:true, openGuard:!!settings.openHereGuard, profilePath:open.length ? settings.profilePath || "" : "", profileName:open.length ? settings.profileName || "" : "", windows, ...safeOptions};
         }, allowed);
         if (["poll", "status"].includes(action) && !result.error) {
             const latest = await api.storage.local.get(["enabled", "liveSharing", "openHereGuard"]);
@@ -425,7 +430,7 @@ function poll() {
                         if (!restored?.error) { pollAgain = true; continue; }
                     }
                     if (status.requestId && status.requestId !== lastRequest && !openingSavedInCurrent) {
-                        const result = await snapshot("snapshot", {requestId:status.requestId});
+                        const result = await snapshot("snapshot", {requestId:status.requestId, ...(Number.isInteger(status.requestWindowId) ? {windowId:status.requestWindowId} : {})});
                         if (!result.error) lastRequest = status.requestId;
                     } else if (!status.error && liveEnabled && (!wasLive || settings.liveError)) await sendLiveSnapshot();
                     if (!status.error && Array.isArray(status.focusCommands)) for (const command of status.focusCommands) await focusRequestedTab(command);

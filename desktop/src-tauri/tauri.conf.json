@@ -9,7 +9,8 @@
     "windows": [{ "label": "main", "title": "Window Warp", "width": 1050, "height": 760, "minWidth": 760, "minHeight": 560 },
       { "label": "radial", "title": "Window Warp Picker", "url": "radial.html", "width": 260, "height": 260, "visible": false, "focus": false, "decorations": false, "resizable": false, "alwaysOnTop": true, "skipTaskbar": true },
       { "label": "quick", "title": "Window Warp", "url": "quick.html", "width": 440, "height": 430, "visible": false, "focus": false, "decorations": false, "resizable": false, "alwaysOnTop": true, "skipTaskbar": true, "center": true },
-      { "label": "workspace-launcher", "title": "Window Warp Workspaces", "url": "workspace-launcher.html", "width": 440, "height": 560, "visible": false, "decorations": false, "resizable": false, "alwaysOnTop": true, "skipTaskbar": true, "center": true }],
+      { "label": "workspace-launcher", "title": "Window Warp Workspaces", "url": "workspace-launcher.html", "width": 440, "height": 560, "visible": false, "decorations": false, "resizable": false, "alwaysOnTop": true, "skipTaskbar": true, "center": true },
+      { "label": "sync-status", "create": false, "title": "Window Warp sync", "url": "sync-status.html", "width": 380, "height": 86, "visible": false, "focus": false, "focusable": false, "decorations": false, "resizable": true, "alwaysOnTop": true, "skipTaskbar": true }],
     "security": { "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost" }
   },
   "bundle": { "active": true, "targets": "all", "icon": ["icons/icon.png", "icons/icon.ico"],

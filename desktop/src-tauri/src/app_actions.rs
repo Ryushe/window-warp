@@ -109,6 +109,7 @@ static CONTROL_QUEUE: Mutex<ControlQueue> = Mutex::new(ControlQueue {
     pending_browser_sync: false,
 });
 static WORKSPACE_CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static WORKSPACE_DISPATCH: Mutex<()> = Mutex::new(());
 static WORKSPACE_ENRICHMENT: Mutex<()> = Mutex::new(());
 
 fn publish_workspace(
@@ -130,13 +131,19 @@ fn publish_workspace(
     app.emit("warp-control", ()).map_err(|e| e.to_string())
 }
 
-fn capture_workspace(app: &AppHandle, sequence: u64) -> Result<(), String> {
+fn capture_workspace(app: &AppHandle, sequence: u64, notice_id: u64) -> Result<(), String> {
     if !*app
         .state::<crate::Runtime>()
         .enabled
         .lock()
         .map_err(|e| e.to_string())?
     {
+        crate::sync_notice::finish(
+            app,
+            notice_id,
+            "review",
+            "Shortcuts are paused. Resume them to sync.",
+        );
         return Ok(());
     }
     // Preserve the current desktop's windows before bringing Warp forward.
@@ -151,8 +158,8 @@ fn capture_workspace(app: &AppHandle, sequence: u64) -> Result<(), String> {
     publish_workspace(
         app,
         sequence,
-        json!({"action":"update-workspace", "captureId":sequence, "capturing":true, "capture":{"profile":&profile,"suggestedId":&suggested}}),
-        true,
+        json!({"action":"update-workspace", "captureId":sequence, "noticeId":notice_id, "capturing":true, "capture":{"profile":&profile,"suggestedId":&suggested}}),
+        app.get_webview_window("sync-status").is_none(),
     )?;
     // A later shortcut can show its own draft immediately, while only the
     // newest request is allowed to finish the slower browser enrichment.
@@ -164,7 +171,7 @@ fn capture_workspace(app: &AppHandle, sequence: u64) -> Result<(), String> {
     publish_workspace(
         app,
         sequence,
-        json!({"action":"update-workspace", "captureId":sequence, "capturing":false, "capture":{"profile":profile,"suggestedId":suggested}}),
+        json!({"action":"update-workspace", "captureId":sequence, "noticeId":notice_id, "capturing":false, "capture":{"profile":profile,"suggestedId":suggested}}),
         false,
     )
 }
@@ -219,14 +226,33 @@ pub fn dispatch(app: &AppHandle, action: &str) {
         return;
     }
     if action == "update-workspace" {
+        if !app
+            .state::<crate::Runtime>()
+            .enabled
+            .lock()
+            .map(|enabled| *enabled)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let _dispatch = WORKSPACE_DISPATCH
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let sequence = WORKSPACE_CAPTURE_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
+        let notice_id = crate::sync_notice::begin(app, "Syncing workspace…");
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            if let Err(error) = capture_workspace(&app, sequence) {
+            if let Err(error) = capture_workspace(&app, sequence, notice_id) {
+                crate::sync_notice::finish(
+                    &app,
+                    notice_id,
+                    "error",
+                    "Workspace sync failed. Open Window Warp for details.",
+                );
                 let _ = publish_workspace(
                     &app,
                     sequence,
-                    json!({"action":"workspace-capture-failed", "captureId":sequence, "error":error}),
+                    json!({"action":"workspace-capture-failed", "captureId":sequence, "noticeId":notice_id, "error":error}),
                     true,
                 );
             }
@@ -366,17 +392,35 @@ fn run(app: &AppHandle, action: &str) -> Result<(), String> {
             app.emit("quick-edit", payload).map_err(|e| e.to_string())?;
             return Ok(());
         }
-        "sync-browser" => json!({"action":action}),
+        "sync-browser" => {
+            let notice_id = crate::sync_notice::begin(app, "Syncing browser tabs…");
+            json!({"action":action, "noticeId":notice_id})
+        }
         _ => return Err("Unknown application shortcut.".into()),
     };
-    app.state::<crate::Runtime>()
-        .control_request
-        .lock()
-        .map_err(|e| e.to_string())?
-        .push_back(request);
-    crate::show(app);
-    app.emit("warp-control", ()).map_err(|e| e.to_string())?;
-    Ok(())
+    let notice_id = request.get("noticeId").and_then(|value| value.as_u64());
+    let result = (|| {
+        app.state::<crate::Runtime>()
+            .control_request
+            .lock()
+            .map_err(|e| e.to_string())?
+            .push_back(request);
+        if notice_id.is_none() || app.get_webview_window("sync-status").is_none() {
+            crate::show(app);
+        }
+        app.emit("warp-control", ()).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        if let Some(id) = notice_id {
+            crate::sync_notice::finish(
+                app,
+                id,
+                "error",
+                "Browser sync failed. Open Window Warp for details.",
+            );
+        }
+    }
+    result
 }
 
 #[cfg(test)]

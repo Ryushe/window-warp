@@ -13,7 +13,7 @@ const defaultWorkspace={id:"work",name:"Work",items:[item("Work Firefox","firefo
 
 async function fixture(workspaces=[defaultWorkspace], options={}) {
     const {window,document}=parseHTML(html), calls=[];
-    let savedReads=0;
+    let savedReads=0, hotkeyCalls=0;
     let saved={version:1,profiles:[{id:"saved",name:"Research tabs",platform:"windows",items:[item("Research Chrome","chromium","https://new.test/")]}]};
     window.WarpErrorTimer={set(element,text,{error}){element.textContent=text;element.hidden=!text;element.classList.toggle("error",error);}};
     window.__TAURI__={core:{async invoke(command,args){
@@ -26,10 +26,12 @@ async function fixture(workspaces=[defaultWorkspace], options={}) {
             return {profile:structuredClone(saved.profiles[0]),refreshed:options.refreshed !== false};
         }
         if(command==="sync_last_linked_browser") {
+            const index=hotkeyCalls++;
             if(options.hotkeyGate) await options.hotkeyGate;
             if(options.hotkeyError) throw new Error(options.hotkeyError);
-            return options.hotkeyDestination || null;
+            return options.hotkeyDestinations?.[index] || options.hotkeyDestination || null;
         }
+        if(command==="finish_sync_notice") return;
         if(command==="restore_saved_browser") return options.restoreResults || [{restored:true}];
         if(command==="delete_saved_browser") {
             if(options.deleteGate) await options.deleteGate;
@@ -120,18 +122,20 @@ test("browser sync shortcut saves the last linked destination and announces succ
     const e=await fixture(undefined,{hotkeyDestination:"Research tabs"});
     const notices=[];
     e.window.addEventListener("warp-sync-complete", event=>notices.push(event.detail.message));
-    e.window.dispatchEvent(new e.window.CustomEvent("warp-browser-sync-request"));
+    e.window.dispatchEvent(new e.window.CustomEvent("warp-browser-sync-request",{detail:{noticeId:12}}));
     await tick(); await tick();
     assert.equal(e.calls.filter(call=>call.command==="sync_last_linked_browser").length,1);
     assert.deepEqual(notices,["Synced Research tabs."]);
+    assert.equal(e.calls.find(call=>call.command==="finish_sync_notice").args.phase,"success");
     assert.match(e.document.querySelector("#saved-browser-status").textContent,/Synced Research tabs/);
 });
 
 test("browser sync shortcut offers a saved browser when there is no link",async()=>{
     const e=await fixture();
-    e.window.dispatchEvent(new e.window.CustomEvent("warp-browser-sync-request"));
+    e.window.dispatchEvent(new e.window.CustomEvent("warp-browser-sync-request",{detail:{noticeId:13}}));
     await tick(); await tick();
     assert.match(e.document.querySelector("#saved-browser-status").textContent,/No linked browser/);
+    assert.equal(e.calls.find(call=>call.command==="finish_sync_notice").args.phase,"review");
     assert.equal(e.document.querySelector('[data-action="sync"]').getAttribute("aria-label"),"Sync tabs for Research tabs");
 });
 
@@ -139,10 +143,26 @@ test("browser sync shortcut reports failure and does not announce success",async
     const e=await fixture(undefined,{hotkeyError:"The linked browser is unavailable."});
     const notices=[];
     e.window.addEventListener("warp-sync-complete", event=>notices.push(event.detail.message));
-    e.window.dispatchEvent(new e.window.CustomEvent("warp-browser-sync-request"));
+    e.window.dispatchEvent(new e.window.CustomEvent("warp-browser-sync-request",{detail:{noticeId:14}}));
     await tick(); await tick();
     assert.match(e.document.querySelector("#saved-browser-status").textContent,/unavailable/);
     assert.deepEqual(notices,[]);
+    assert.equal(e.calls.find(call=>call.command==="finish_sync_notice").args.phase,"error");
+});
+
+test("repeated shortcut presses sync again so the latest link and tabs are used",async()=>{
+    let release;
+    const hotkeyGate=new Promise(resolve=>{release=resolve;});
+    const e=await fixture(undefined,{hotkeyDestinations:["Research tabs","Later tabs"],hotkeyGate});
+    const send=id=>e.window.dispatchEvent(new e.window.CustomEvent("warp-browser-sync-request",{detail:{noticeId:id}}));
+    send(20); await tick(); send(21); await tick();
+    assert.equal(e.calls.filter(call=>call.command==="sync_last_linked_browser").length,1);
+    release(); await tick(); await tick(); await tick();
+    assert.equal(e.calls.filter(call=>call.command==="sync_last_linked_browser").length,2);
+    const result=e.calls.filter(call=>call.command==="finish_sync_notice").at(-1);
+    assert.equal(result.args.id,21);
+    assert.equal(result.args.phase,"success");
+    assert.match(result.args.message,/Later tabs/);
 });
 
 test("browser sync shortcut explains an open edit inside that editor",async()=>{

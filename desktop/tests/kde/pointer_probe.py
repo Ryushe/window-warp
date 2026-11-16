@@ -37,19 +37,21 @@ def call(method, *args):
 
 with tempfile.TemporaryDirectory(prefix="window-warp-pointer-probe-") as folder:
     script = Path(folder) / "pointer.js"
-    if sys.argv[1:] == ["--radial"]:
+    if sys.argv[1:] in (["--radial"], ["--sync-status"]):
         # The nested test desktop has one owned picker. Read KWin's logical
         # compositor geometry, rather than Wayland client-local coordinates.
+        caption = "Window Warp Picker" if sys.argv[1] == "--radial" else "Window Warp sync"
         script.write_text(f'''var modern = "activeWindow" in workspace;
 var all = Array.prototype.slice.call(modern ? workspace.stackingOrder : workspace.clientList());
-var picker = all.filter(function(w) {{ return !w.deleted && String(w.caption) === "Window Warp Picker"; }})[0];
+var picker = all.filter(function(w) {{ return !w.deleted && String(w.caption) === {json.dumps(caption)}; }})[0];
 var frame = picker ? picker.frameGeometry : null;
 callDBus("{service}", "/Probe", "com.windowwarp.PointerProbe", "receive", JSON.stringify({{
   pointer:{{x:Math.round(workspace.cursorPos.x),y:Math.round(workspace.cursorPos.y)}},
+  focused: !!picker && (modern ? workspace.activeWindow : workspace.activeClient) === picker,
   frame:frame ? {{x:Math.round(frame.x),y:Math.round(frame.y),width:Math.round(frame.width),height:Math.round(frame.height)}} : null
 }}));''')
     elif sys.argv[1:]:
-        raise ValueError("Usage: pointer_probe.py [--radial]")
+        raise ValueError("Usage: pointer_probe.py [--radial|--sync-status]")
     else:
         script.write_text(f'callDBus("{service}", "/Probe", "com.windowwarp.PointerProbe", "receive", JSON.stringify({{x:Math.round(workspace.cursorPos.x),y:Math.round(workspace.cursorPos.y)}}));')
     assert call("loadScript", str(script), name) >= 0
