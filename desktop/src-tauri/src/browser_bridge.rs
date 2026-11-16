@@ -222,6 +222,7 @@ struct PreparedExtension {
 #[derive(Default)]
 struct State {
     config: Config,
+    ownership_generation: u64,
     running: Option<Arc<AtomicBool>>,
     worker: Option<std::thread::JoinHandle<()>>,
     snapshots: Vec<Snapshot>,
@@ -646,6 +647,30 @@ impl Bridge {
     pub fn capture_snapshots(&self) -> CapturedSnapshots {
         self.capture_snapshots_with_discovery(false, false)
     }
+    pub(crate) fn with_current_destination<T>(
+        &self,
+        id: &str,
+        expected: &str,
+        generation: u64,
+        saved: &WorkspaceItem,
+        client_id: &str,
+        window_id: i64,
+        action: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let state = self.state.lock().map_err(|e| e.to_string())?;
+        if state.ownership_generation != generation
+            || destination_revision(&state.config, id)?.as_deref() != Some(expected)
+        {
+            return Err(
+                "Browser links changed while syncing. Choose the browser window and try again."
+                    .into(),
+            );
+        }
+        if has_other_live_item(&state, id, &saved_window_key(saved), client_id, window_id) {
+            return Err("Another browser has live updates for this destination. Turn those updates off, then try again.".into());
+        }
+        action()
+    }
     fn capture_snapshots_with_discovery(
         &self,
         discover: bool,
@@ -753,11 +778,13 @@ fn invalidate_bindings_for_restore(
 // safely, so forget the labels until a fresh match is available.
 fn remember_opened_for_state(state: &mut State, active: Active) {
     remember_opened(&mut state.config, active);
+    state.ownership_generation = state.ownership_generation.wrapping_add(1);
     state.live_destinations.clear();
 }
 
 fn commit_opened_config(state: &mut State, config: Config) {
     state.config = config;
+    state.ownership_generation = state.ownership_generation.wrapping_add(1);
     state.live_destinations.clear();
 }
 
@@ -944,52 +971,146 @@ pub async fn current_browser_tabs(
     tauri::async_runtime::spawn_blocking(move || {
         let bridge = app.state::<Bridge>();
         let snapshots = bridge.capture_snapshots_with_discovery(true, false);
-        let snapshot = crate::platform::desktop_snapshot(&app)?;
-        let targets = {
-            let state = bridge.state.lock().map_err(|e| e.to_string())?;
-            let mut targets = HashSet::from([(window_id.clone(), pid)]);
-            for active in state
-                .config
-                .active
-                .values()
-                .chain(state.config.opened.values())
+        tabs_for_native_window(&app, &snapshots, &window_id, pid)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn tabs_for_native_window(
+    app: &AppHandle,
+    snapshots: &CapturedSnapshots,
+    window_id: &str,
+    pid: u32,
+) -> Result<Option<Browser>, String> {
+    let snapshot = crate::platform::desktop_snapshot(app)?;
+    let targets = {
+        let bridge = app.state::<Bridge>();
+        let state = bridge.state.lock().map_err(|e| e.to_string())?;
+        let mut targets = HashSet::from([(window_id.to_string(), pid)]);
+        for active in state
+            .config
+            .active
+            .values()
+            .chain(state.config.opened.values())
+        {
+            for (index, _) in active
+                .saved
+                .iter()
+                .enumerate()
+                .filter(|(_, saved)| saved.0 == window_id && saved.1 == pid)
             {
-                for (index, _) in active
-                    .saved
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, saved)| saved.0 == window_id && saved.1 == pid)
-                {
-                    if let Some(Some(target)) = active.targets.get(index) {
-                        targets.insert(target.clone());
-                    }
+                if let Some(Some(target)) = active.targets.get(index) {
+                    targets.insert(target.clone());
                 }
             }
-            targets
-        };
-        let matches: Vec<_> = snapshot
-            .windows
-            .iter()
-            .filter(|entry| targets.contains(&(entry.window.id.clone(), entry.window.pid)))
-            .collect();
-        if matches.len() != 1 {
-            return Ok(None);
         }
-        let target = (matches[0].window.id.clone(), matches[0].window.pid);
-        let mut captured = crate::workspaces::capture(
-            snapshot
-                .windows
-                .into_iter()
-                .map(|entry| entry.window)
-                .collect(),
-            String::new(),
-        );
-        snapshots.enrich(&mut captured.items);
-        Ok(captured
-            .items
+        targets
+    };
+    let matches: Vec<_> = snapshot
+        .windows
+        .iter()
+        .filter(|entry| targets.contains(&(entry.window.id.clone(), entry.window.pid)))
+        .collect();
+    let [matched] = matches.as_slice() else {
+        return Ok(None);
+    };
+    let target = (matched.window.id.clone(), matched.window.pid);
+    let mut captured = crate::workspaces::capture(
+        snapshot
+            .windows
             .into_iter()
-            .find(|item| item.window.id == target.0 && item.window.pid == target.1)
-            .and_then(|item| item.browser))
+            .map(|entry| entry.window)
+            .collect(),
+        String::new(),
+    );
+    snapshots.enrich(&mut captured.items);
+    Ok(captured
+        .items
+        .into_iter()
+        .find(|item| item.window.id == target.0 && item.window.pid == target.1)
+        .and_then(|item| item.browser))
+}
+
+// Explicit extension links survive native window recreation during a browser
+// session. Use them ahead of title/geometry matching, but never choose between
+// multiple windows linked to the same saved browser.
+fn tabs_for_linked_saved_browser(
+    snapshots: &[Snapshot],
+    bindings: &[BrowserBinding],
+    destination: &str,
+    saved: &WorkspaceItem,
+) -> Result<Option<(Browser, String, i64)>, String> {
+    let Some(browser) = saved.browser.as_ref() else {
+        return Ok(None);
+    };
+    let mut matched = Vec::new();
+    for snapshot in snapshots {
+        if snapshot.session_id.is_empty() || snapshot.browser != browser.kind {
+            continue;
+        }
+        for window in &snapshot.windows {
+            let mut owners = bindings.iter().filter(|binding| {
+                binding.client_id == snapshot.client_id
+                    && binding.session_id == snapshot.session_id
+                    && binding.window_id == window.id
+            });
+            let (Some(owner), None) = (owners.next(), owners.next()) else {
+                continue;
+            };
+            if owner.destination_id == destination && owner.saved == saved_window_key(saved) {
+                matched.push((snapshot, window));
+            }
+        }
+    }
+    let (snapshot, window) = match matched.as_slice() {
+        [] => return Ok(None),
+        [window] => window,
+        _ => return Err("More than one open browser window is linked to this saved browser. Use Sync tabs in the window you want to save.".into()),
+    };
+    let mut current = browser.clone();
+    current.tabs = window.tabs.clone();
+    current.active_tab = window.active_tab;
+    if current.tabs.is_empty() || current.validate().is_err() {
+        return Err("The linked browser has no shareable tabs to sync.".into());
+    }
+    Ok(Some((current, snapshot.client_id.clone(), window.id)))
+}
+
+pub async fn current_saved_browser_tabs(
+    app: AppHandle,
+    destination: String,
+    saved: WorkspaceItem,
+) -> Result<Option<(Browser, String, u64, String, i64)>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bridge = app.state::<Bridge>();
+        let (bindings, version, generation) = {
+            let state = bridge.state.lock().map_err(|e| e.to_string())?;
+            if !state
+                .config
+                .browser_bindings
+                .iter()
+                .any(|binding| binding.destination_id == destination)
+            {
+                return Ok(None);
+            }
+            let Some(version) = destination_revision(&state.config, &destination)? else {
+                return Ok(None);
+            };
+            (
+                state.config.browser_bindings.clone(),
+                version,
+                state.ownership_generation,
+            )
+        };
+        let snapshots = bridge.capture_snapshots_with_discovery(true, true);
+        Ok(
+            tabs_for_linked_saved_browser(&snapshots.0, &bindings, &destination, &saved)?.map(
+                |(current, client_id, window_id)| {
+                    (current, version, generation, client_id, window_id)
+                },
+            ),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1960,6 +2081,7 @@ pub fn set_bridge_enabled(app: AppHandle, enabled: bool) -> Result<BridgeInfo, S
             state.awaiting.clear();
             state.requested.clear();
             state.config.enabled = false;
+            state.ownership_generation = state.ownership_generation.wrapping_add(1);
             state.config.live = false;
             state.config.live_clients.clear();
             write_config(&app, &state.config)?;
@@ -1991,11 +2113,11 @@ pub fn set_bridge_live(app: AppHandle, live: bool) -> Result<BridgeInfo, String>
 }
 pub fn restore_enabled(app: &AppHandle) -> Result<(), String> {
     let config = read_config(app);
-    app.state::<Bridge>()
-        .state
-        .lock()
-        .map_err(|e| e.to_string())?
-        .config = config.clone();
+    {
+        let bridge = app.state::<Bridge>();
+        let mut state = bridge.state.lock().map_err(|e| e.to_string())?;
+        commit_opened_config(&mut state, config.clone());
+    }
     if config.enabled {
         start(app)?;
     }
@@ -2037,6 +2159,7 @@ fn start(app: &AppHandle) -> Result<(), String> {
     write_config(app, &config)?;
     let running = Arc::new(AtomicBool::new(true));
     state.config = config.clone();
+    state.ownership_generation = state.ownership_generation.wrapping_add(1);
     state.running = Some(running.clone());
     let app = app.clone();
     state.worker = Some(std::thread::spawn(move || {
@@ -3077,17 +3200,42 @@ fn has_other_live_destination(
     client_id: &str,
     window_id: Option<i64>,
 ) -> bool {
+    state
+        .config
+        .browser_bindings
+        .iter()
+        .any(|binding| is_other_live_binding(state, binding, id, client_id, window_id))
+}
+
+fn has_other_live_item(
+    state: &State,
+    id: &str,
+    saved: &(String, u32, String, String),
+    client_id: &str,
+    window_id: i64,
+) -> bool {
     state.config.browser_bindings.iter().any(|binding| {
-        binding.destination_id == id
-            && !(binding.client_id == client_id && Some(binding.window_id) == window_id)
-            && client_live(state, &binding.client_id)
-            && (binding.client_id == client_id
-                || state.connections.iter().any(|connection| {
-                    connection.client_id == binding.client_id
-                        && connection.session_id == binding.session_id
-                        && connection.updated.elapsed() < SNAPSHOT_LIFETIME
-                }))
+        &binding.saved == saved
+            && is_other_live_binding(state, binding, id, client_id, Some(window_id))
     })
+}
+
+fn is_other_live_binding(
+    state: &State,
+    binding: &BrowserBinding,
+    id: &str,
+    client_id: &str,
+    window_id: Option<i64>,
+) -> bool {
+    binding.destination_id == id
+        && !(binding.client_id == client_id && Some(binding.window_id) == window_id)
+        && client_live(state, &binding.client_id)
+        && (binding.client_id == client_id
+            || state.connections.iter().any(|connection| {
+                connection.client_id == binding.client_id
+                    && connection.session_id == binding.session_id
+                    && connection.updated.elapsed() < SNAPSHOT_LIFETIME
+            }))
 }
 
 fn link_current_from_extension(
@@ -3357,6 +3505,7 @@ fn handle(
                 .config
                 .browser_bindings
                 .retain(|binding| binding.client_id != client_id);
+            state.ownership_generation = state.ownership_generation.wrapping_add(1);
             state.live_destinations.remove(&client_id);
             state.extension_operations.remove(&client_id);
             write_config(app, &state.config)?;
@@ -3382,6 +3531,7 @@ fn handle(
             });
             write_config(app, &config)?;
             state.config = config;
+            state.ownership_generation = state.ownership_generation.wrapping_add(1);
             if let Some(destinations) = state.live_destinations.get_mut(&client_id) {
                 destinations.remove(&window_id);
             }
@@ -3497,6 +3647,7 @@ fn handle(
                     warning = Some("The item was deleted, but its sync links could not be cleared permanently. Reconnect the browser before syncing.");
                 }
                 state.config = config;
+                state.ownership_generation = state.ownership_generation.wrapping_add(1);
             }
             for destinations in state.live_destinations.values_mut() {
                 destinations.retain(|_, (destination_id, _)| destination_id != id);
@@ -3637,7 +3788,7 @@ fn handle(
         return Ok(serde_json::json!({"suggestions": suggestions}));
     }
     if request.action == "sync-current" {
-        return sync_current_from_extension(app, &request, &client_id);
+        return sync_current_from_extension(app, &request, &client_id, None);
     }
     if request.action == "update-elsewhere" {
         return replace_tabs_elsewhere(app, &request, &client_id);
@@ -4431,6 +4582,221 @@ fn resolve_browser_targets(
     resolved
 }
 
+fn exact_capture_indices(
+    saved: &crate::workspaces::Workspace,
+    capture: &crate::workspaces::Workspace,
+) -> Option<Vec<usize>> {
+    if saved.platform != capture.platform
+        || saved.items.is_empty()
+        || saved.items.len() != capture.items.len()
+    {
+        return None;
+    }
+    let mut used = HashSet::new();
+    let mut indices = Vec::new();
+    for item in &saved.items {
+        let original = &item.window;
+        if original.id.is_empty() || original.pid == 0 || original.app_id.is_empty() {
+            return None;
+        }
+        let matches: Vec<_> = capture
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(index, current)| {
+                !used.contains(index)
+                    && current.window.id == original.id
+                    && current.window.pid == original.pid
+                    && current.window.app_id.eq_ignore_ascii_case(&original.app_id)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let [index] = matches.as_slice() else {
+            return None;
+        };
+        used.insert(*index);
+        indices.push(*index);
+    }
+    Some(indices)
+}
+
+// Update layout only for one exact saved workspace. Browser tabs must come
+// from fresh extension snapshots with explicit session/window ownership;
+// the captured browser data may instead be a heuristic or a recovery file.
+fn apply_verified_workspace_capture(
+    store: &mut crate::workspaces::WorkspaceStore,
+    saved_browsers: &crate::workspaces::WorkspaceStore,
+    state: &State,
+    snapshots: &[Snapshot],
+    workspace_id: &str,
+    capture: &crate::workspaces::Workspace,
+) -> bool {
+    let candidates: Vec<_> = store
+        .profiles
+        .iter()
+        .enumerate()
+        .filter_map(|(index, profile)| {
+            exact_capture_indices(profile, capture).map(|indices| (index, indices))
+        })
+        .collect();
+    let [(profile_index, indices)] = candidates.as_slice() else {
+        return false;
+    };
+    if store.profiles[*profile_index].id != workspace_id {
+        return false;
+    }
+    let mut browsers = HashMap::new();
+    for snapshot in snapshots {
+        for target in resolve_browser_targets(
+            store,
+            saved_browsers,
+            &state.config.opened,
+            &state.config.browser_bindings,
+            &[],
+            snapshot,
+        ) {
+            if target.saved_browser || target.id != workspace_id {
+                continue;
+            }
+            let item = &store.profiles[*profile_index].items[target.item_index];
+            let window = &snapshot.windows[target.extension_index];
+            if window.tabs.is_empty()
+                || has_other_live_item(
+                    state,
+                    workspace_id,
+                    &saved_window_key(item),
+                    &snapshot.client_id,
+                    window.id,
+                )
+            {
+                return false;
+            }
+            let mut browser = item.browser.clone().unwrap_or_else(|| Browser {
+                kind: snapshot.browser,
+                profile_path: snapshot.profile_path.clone(),
+                profile_name: snapshot.profile_name.clone(),
+                tabs: Vec::new(),
+                active_tab: 1,
+            });
+            browser.tabs = window.tabs.clone();
+            browser.active_tab = window.active_tab;
+            if browser.validate().is_err() || browsers.insert(target.item_index, browser).is_some()
+            {
+                return false;
+            }
+        }
+    }
+    let profile = &mut store.profiles[*profile_index];
+    if profile.items.iter().enumerate().any(|(index, item)| {
+        has_browser(std::slice::from_ref(item)) && !browsers.contains_key(&index)
+    }) {
+        return false;
+    }
+    // A native ID and PID can be reused within a browser process. Until we
+    // have a lifetime identity, never auto-save changed window placement.
+    if profile.items.iter().enumerate().any(|(index, item)| {
+        let saved = &item.window;
+        let current = &capture.items[indices[index]].window;
+        saved.rect != current.rect
+            || saved.work_area != current.work_area
+            || saved.monitor != current.monitor
+            || saved.monitor_name != current.monitor_name
+            || saved.maximized_horizontal != current.maximized_horizontal
+            || saved.maximized_vertical != current.maximized_vertical
+            || saved.fullscreen != current.fullscreen
+    }) {
+        return false;
+    }
+    for (index, item) in profile.items.iter_mut().enumerate() {
+        if let Some(browser) = browsers.remove(&index) {
+            item.browser = Some(browser);
+            item.capture_note.clear();
+        }
+    }
+    true
+}
+
+#[tauri::command]
+pub async fn sync_captured_workspace(
+    app: AppHandle,
+    workspace_id: String,
+    capture: crate::workspaces::Workspace,
+    expected: crate::workspaces::WorkspaceStore,
+) -> Result<Option<crate::workspaces::WorkspaceStore>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(selected) = expected
+            .profiles
+            .iter()
+            .find(|profile| profile.id == workspace_id)
+        else {
+            return Ok(None);
+        };
+        let bridge = app.state::<Bridge>();
+        let (snapshots, expected_link_version) = if has_browser(&selected.items) {
+            let version = {
+                let state = bridge.state.lock().map_err(|e| e.to_string())?;
+                if !state
+                    .config
+                    .browser_bindings
+                    .iter()
+                    .any(|binding| binding.destination_id == workspace_id)
+                {
+                    return Ok(None);
+                }
+                destination_revision(&state.config, &workspace_id)?
+                    .map(|version| (version, state.ownership_generation))
+            };
+            (
+                bridge.capture_snapshots_with_discovery(true, false),
+                version,
+            )
+        } else {
+            (CapturedSnapshots::default(), None)
+        };
+        let runtime = app.state::<crate::Runtime>();
+        let _guard = runtime.workspace_io.lock().map_err(|e| e.to_string())?;
+        if runtime.restoring.load(Ordering::SeqCst) {
+            return Err("Wait for the workspace to finish opening, then sync again.".into());
+        }
+        let mut store = crate::workspaces::load(&app)?;
+        if serde_json::to_value(&store).map_err(|e| e.to_string())?
+            != serde_json::to_value(&expected).map_err(|e| e.to_string())?
+        {
+            return Err(
+                "Workspaces changed while syncing. Review the latest workspace and try again."
+                    .into(),
+            );
+        }
+        let state = bridge.state.lock().map_err(|e| e.to_string())?;
+        if let Some((version, generation)) = expected_link_version {
+            if state.ownership_generation != generation
+                || destination_revision(&state.config, &workspace_id)?.as_deref()
+                    != Some(version.as_str())
+            {
+                return Err(
+                    "Browser links changed while syncing. Review the workspace and try again."
+                        .into(),
+                );
+            }
+        }
+        let saved_browsers = crate::workspaces::load_saved_browsers(&app)?;
+        if !apply_verified_workspace_capture(
+            &mut store,
+            &saved_browsers,
+            &state,
+            &snapshots.0,
+            &workspace_id,
+            &capture,
+        ) {
+            return Ok(None);
+        }
+        crate::workspaces::save(&app, &store)?;
+        Ok(Some(store))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn status_destination(
     request: &Request,
     client_id: &str,
@@ -4661,10 +5027,93 @@ fn apply_owned_snapshot(
         destinations,
     ))
 }
+
+// A shortcut has no browser sender. Use only the most recently explicitly
+// linked window, and recheck its destination and saved item after asking the
+// extension for fresh tabs. Never fall back to a different linked window.
+#[tauri::command]
+pub async fn sync_last_linked_browser(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = app.state::<crate::Runtime>();
+        let (binding, item_revision, destination_version, generation) = {
+            let _guard = runtime.workspace_io.lock().map_err(|e| e.to_string())?;
+            let bridge = app.state::<Bridge>();
+            let state = bridge.state.lock().map_err(|e| e.to_string())?;
+            let Some(binding) = state.config.browser_bindings.last().cloned() else {
+                return Ok(None);
+            };
+            let workspaces = crate::workspaces::load(&app)?;
+            let saved = crate::workspaces::load_saved_browsers(&app)?;
+            let Some((profile, _)) = browser_destination(&workspaces, &saved, &binding.destination_id) else {
+                return Ok(None);
+            };
+            let mut items = profile.items.iter().filter(|item| saved_window_key(item) == binding.saved);
+            let (Some(item), None) = (items.next(), items.next()) else { return Ok(None) };
+            let version = destination_revision(&state.config, &binding.destination_id)?
+                .ok_or("The linked browser destination is no longer available.")?;
+            (binding, revision(item)?, version, state.ownership_generation)
+        };
+        let bridge = app.state::<Bridge>();
+        let snapshots = bridge.capture_snapshots_with_discovery(true, true);
+        let Some(snapshot) = snapshot_for_binding(&snapshots.0, &binding) else {
+            return Err("The last linked browser window is unavailable. Open it, or choose a browser to sync below.".into());
+        };
+        let request = Request {
+            action: "sync-current".into(), browser: snapshot.browser,
+            client_id: snapshot.client_id.clone(), session_id: snapshot.session_id.clone(),
+            installation_id: String::new(), profile_path: snapshot.profile_path.clone(),
+            profile_name: snapshot.profile_name.clone(), windows: snapshot.windows.clone(),
+            request_id: String::new(), live: false, explicit: true, workspace_id: String::new(),
+            item_index: None, window_id: Some(binding.window_id), name: String::new(),
+            saved_browser_id: String::new(), expected_revision: item_revision,
+            operation_id: String::new(), make_current: None, supports_focus: false,
+            expected_destination_id: Some(destination_version),
+        };
+        let result = sync_current_from_extension(&app, &request, &binding.client_id, Some(generation))?;
+        result.get("destination").and_then(|value| value.as_str()).map(|name| Some(name.to_string()))
+            .ok_or_else(|| "The browser sync did not report a destination.".into())
+    }).await.map_err(|e| e.to_string())?
+}
+
+fn snapshot_for_binding<'a>(
+    snapshots: &'a [Snapshot],
+    binding: &BrowserBinding,
+) -> Option<&'a Snapshot> {
+    let mut matches = snapshots.iter().filter(|snapshot| {
+        snapshot.client_id == binding.client_id
+            && snapshot.session_id == binding.session_id
+            && !snapshot.session_id.is_empty()
+            && snapshot
+                .windows
+                .iter()
+                .filter(|window| window.id == binding.window_id)
+                .count()
+                == 1
+    });
+    match (matches.next(), matches.next()) {
+        (Some(snapshot), None) => Some(snapshot),
+        _ => None,
+    }
+}
+
+fn is_latest_link(
+    bindings: &[BrowserBinding],
+    client_id: &str,
+    session_id: &str,
+    window_id: i64,
+) -> bool {
+    bindings.last().is_some_and(|binding| {
+        binding.client_id == client_id
+            && binding.session_id == session_id
+            && binding.window_id == window_id
+    })
+}
+
 fn sync_current_from_extension(
     app: &AppHandle,
     request: &Request,
     client_id: &str,
+    expected_generation: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     let window = selected_extension_window(request)?;
     let runtime = app.state::<crate::Runtime>();
@@ -4690,6 +5139,20 @@ fn sync_current_from_extension(
     }
     let bridge = app.state::<Bridge>();
     let mut state = bridge.state.lock().map_err(|error| error.to_string())?;
+    let require_latest_binding = expected_generation.is_some();
+    if expected_generation.is_some_and(|generation| state.ownership_generation != generation) {
+        return Err("Browser links changed while syncing. Press the shortcut again.".into());
+    }
+    if require_latest_binding
+        && !is_latest_link(
+            &state.config.browser_bindings,
+            client_id,
+            &snapshot.session_id,
+            window.id,
+        )
+    {
+        return Err("The last linked browser changed. Press the shortcut again to sync it.".into());
+    }
     let mut workspaces = crate::workspaces::load(app)?;
     let mut saved = crate::workspaces::load_saved_browsers(app)?;
     if !request.expected_revision.is_empty() {
@@ -4715,6 +5178,13 @@ fn sync_current_from_extension(
     let destination = destinations.get(&window.id).cloned().ok_or(
         "This window has no unique saved destination. Choose a saved browser or workspace to sync.",
     )?;
+    if require_latest_binding
+        && state.config.browser_bindings.last().is_some_and(|binding| {
+            has_other_live_item(&state, &destination.0, &binding.saved, client_id, window.id)
+        })
+    {
+        return Err("Another browser has live updates for this destination. Turn those updates off, then try the sync shortcut again.".into());
+    }
     let current_revision = destination_revision(&state.config, &destination.0)?
         .ok_or("The current sync destination is no longer available.")?;
     confirm_sync_destination(
@@ -6283,6 +6753,222 @@ mod tests {
             destination_id: destination.into(),
             saved: saved_window_key(saved),
         }
+    }
+
+    #[test]
+    fn saved_browser_refresh_prefers_an_exact_live_extension_binding() {
+        let mut saved = item("old-native-window", "Saved", 0);
+        saved.browser = Some(Browser {
+            kind: BrowserKind::Chromium,
+            profile_path: "original-profile".into(),
+            profile_name: "Original".into(),
+            tabs: vec![Tab {
+                url: "https://old.test/".into(),
+                title: String::new(),
+            }],
+            active_tab: 1,
+        });
+        let incoming = snapshot();
+        let binding = test_browser_binding("fixture", "session", 1, "saved", &saved);
+        let result = tabs_for_linked_saved_browser(
+            std::slice::from_ref(&incoming),
+            std::slice::from_ref(&binding),
+            "saved",
+            &saved,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.0.tabs[0].url, "https://example.test/");
+        assert_eq!(result.0.profile_path, "original-profile");
+        assert_eq!(result.1, "fixture");
+        assert_eq!(result.2, 1);
+        let mut restarted = incoming.clone();
+        restarted.session_id = "new-session".into();
+        assert!(
+            tabs_for_linked_saved_browser(&[restarted], &[binding.clone()], "saved", &saved)
+                .unwrap()
+                .is_none()
+        );
+        let mut duplicate = incoming.clone();
+        duplicate.windows[0].id = 2;
+        let second = test_browser_binding("fixture", "session", 2, "saved", &saved);
+        assert!(tabs_for_linked_saved_browser(
+            &[incoming, duplicate],
+            &[binding, second],
+            "saved",
+            &saved
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn hotkey_link_requires_the_current_unique_browser_session_and_last_link() {
+        let saved = item("window", "Saved", 0);
+        let first = test_browser_binding("fixture", "session", 1, "saved", &saved);
+        let incoming = snapshot();
+        assert!(snapshot_for_binding(std::slice::from_ref(&incoming), &first).is_some());
+        let mut restarted = incoming.clone();
+        restarted.session_id = "new-session".into();
+        assert!(snapshot_for_binding(&[restarted], &first).is_none());
+        assert!(snapshot_for_binding(&[incoming.clone(), incoming], &first).is_none());
+        assert!(is_latest_link(
+            std::slice::from_ref(&first),
+            "fixture",
+            "session",
+            1
+        ));
+        let second = test_browser_binding("other", "session", 2, "other-saved", &saved);
+        assert!(!is_latest_link(&[first, second], "fixture", "session", 1));
+    }
+
+    #[test]
+    fn ownership_generation_detects_a_link_changed_away_and_back() {
+        let saved = item("native", "Browser", 0);
+        let mut state = State::default();
+        let mut first = state.config.clone();
+        first.browser_bindings.push(test_browser_binding(
+            "fixture", "session", 1, "work", &saved,
+        ));
+        commit_opened_config(&mut state, first.clone());
+        let version = destination_revision(&state.config, "work").unwrap();
+        let generation = state.ownership_generation;
+        let mut second = first.clone();
+        second.browser_bindings[0].destination_id = "other".into();
+        commit_opened_config(&mut state, second);
+        commit_opened_config(&mut state, first);
+        assert_eq!(
+            destination_revision(&state.config, "work").unwrap(),
+            version
+        );
+        assert_ne!(state.ownership_generation, generation);
+    }
+
+    #[test]
+    fn competing_live_writers_are_compared_per_browser_item() {
+        let first = item("first", "One", 0);
+        let second = item("second", "Two", 0);
+        let mut state = State::default();
+        state.config.live_clients.insert("fixture".into(), true);
+        state.config.browser_bindings.push(test_browser_binding(
+            "fixture", "session", 1, "work", &first,
+        ));
+        state.config.browser_bindings.push(test_browser_binding(
+            "fixture", "session", 2, "work", &second,
+        ));
+        assert!(!has_other_live_item(
+            &state,
+            "work",
+            &saved_window_key(&first),
+            "fixture",
+            1
+        ));
+        state.config.browser_bindings.push(test_browser_binding(
+            "fixture", "session", 3, "work", &first,
+        ));
+        assert!(has_other_live_item(
+            &state,
+            "work",
+            &saved_window_key(&first),
+            "fixture",
+            1
+        ));
+    }
+
+    #[test]
+    fn workspace_auto_sync_uses_only_fresh_explicit_browser_bindings() {
+        let mut saved = item("native", "Browser", 0);
+        saved.window.app_id = "firefox.exe".into();
+        saved.launch.args = vec!["--custom".into()];
+        saved.browser = Some(Browser {
+            kind: BrowserKind::Firefox,
+            profile_path: "profile-a".into(),
+            profile_name: "A".into(),
+            tabs: vec![Tab {
+                url: "https://saved.test/".into(),
+                title: String::new(),
+            }],
+            active_tab: 1,
+        });
+        let profile = crate::workspaces::Workspace {
+            id: "work".into(),
+            name: "Work".into(),
+            platform: "windows".into(),
+            items: vec![saved.clone()],
+        };
+        let original = crate::workspaces::WorkspaceStore {
+            version: 1,
+            profiles: vec![profile.clone()],
+        };
+        let empty = crate::workspaces::WorkspaceStore {
+            version: 1,
+            profiles: vec![],
+        };
+        let mut capture = profile.clone();
+        capture.items[0].browser.as_mut().unwrap().tabs[0].url =
+            "https://stale-recovery.test/".into();
+        let mut incoming = snapshot();
+        incoming.browser = BrowserKind::Firefox;
+        incoming.windows[0].tabs[0].url = "https://live.test/".into();
+        let mut state = State::default();
+        let mut result = original.clone();
+        assert!(!apply_verified_workspace_capture(
+            &mut result,
+            &empty,
+            &state,
+            &[incoming.clone()],
+            "work",
+            &capture
+        ));
+        state.config.browser_bindings.push(test_browser_binding(
+            "fixture", "session", 1, "work", &saved,
+        ));
+        let mut restarted = incoming.clone();
+        restarted.session_id = "new-session".into();
+        assert!(!apply_verified_workspace_capture(
+            &mut result,
+            &empty,
+            &state,
+            &[restarted],
+            "work",
+            &capture
+        ));
+        assert!(!apply_verified_workspace_capture(
+            &mut result,
+            &empty,
+            &state,
+            &[incoming.clone(), incoming.clone()],
+            "work",
+            &capture
+        ));
+        assert_eq!(
+            result.profiles[0].items[0].browser.as_ref().unwrap().tabs[0].url,
+            "https://saved.test/"
+        );
+        let mut moved = capture.clone();
+        moved.items[0].window.rect.x = 400;
+        assert!(!apply_verified_workspace_capture(
+            &mut result,
+            &empty,
+            &state,
+            std::slice::from_ref(&incoming),
+            "work",
+            &moved
+        ));
+        assert!(apply_verified_workspace_capture(
+            &mut result,
+            &empty,
+            &state,
+            &[incoming],
+            "work",
+            &capture
+        ));
+        let item = &result.profiles[0].items[0];
+        assert_eq!(
+            item.browser.as_ref().unwrap().tabs[0].url,
+            "https://live.test/"
+        );
+        assert_eq!(item.window.rect.x, 0);
+        assert_eq!(item.launch.args, ["--custom"]);
     }
 
     #[test]

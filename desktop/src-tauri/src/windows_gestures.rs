@@ -254,7 +254,7 @@ static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(|| Mutex::new(Session
 
 // A sync gesture is resolved by a single worker in physical event order. The
 // hook queues events immediately, before a busy UI thread can delay them.
-const DOUBLE_PRESS_INTERVAL: Duration = Duration::from_millis(350);
+const DOUBLE_PRESS_INTERVAL: Duration = Duration::from_millis(500);
 static SYNC_SENDER: Mutex<Option<mpsc::Sender<SyncEvent<AppHandle>>>> = Mutex::new(None);
 static SYNC_GATE: Mutex<SyncGate> = Mutex::new(SyncGate {
     epoch: 0,
@@ -1325,13 +1325,13 @@ mod tests {
         );
         expire_sync(
             &mut pending,
-            start + Duration::from_millis(549),
+            start + Duration::from_millis(200) + DOUBLE_PRESS_INTERVAL - Duration::from_millis(1),
             &mut dispatch,
         );
         assert!(actions.borrow().is_empty());
         expire_sync(
             &mut pending,
-            start + Duration::from_millis(550),
+            start + Duration::from_millis(200) + DOUBLE_PRESS_INTERVAL,
             &mut dispatch,
         );
         assert_eq!(*actions.borrow(), ["update-workspace"]);
@@ -1368,7 +1368,7 @@ mod tests {
             SyncEvent::Down {
                 app: (),
                 cycle: cycle.clone(),
-                at: start + Duration::from_millis(400),
+                at: start + Duration::from_millis(50) + DOUBLE_PRESS_INTERVAL,
             },
             &mut dispatch,
         );
@@ -1416,7 +1416,7 @@ mod tests {
             SyncEvent::Down {
                 app: (),
                 cycle: cycle.clone(),
-                at: start + Duration::from_millis(351),
+                at: start + DOUBLE_PRESS_INTERVAL + Duration::from_millis(1),
             },
             &mut dispatch,
         );
@@ -1424,7 +1424,7 @@ mod tests {
             &mut pending,
             SyncEvent::Up {
                 cycle,
-                at: start + Duration::from_millis(400),
+                at: start + DOUBLE_PRESS_INTERVAL + Duration::from_millis(50),
             },
             &mut dispatch,
         );

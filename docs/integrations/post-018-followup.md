@@ -3,7 +3,7 @@
 - **Status:** 0.1.9 candidate checkpoint; native KDE, package, physical-key and release gates remain open.
 - **Base:** `v0.1.8` (`555b9f7`); prior follow-up checkpoint `adf1578`.
 - **Working ref:** `codex/window-warp-018-followup` in the attached worktree.
-- **Implementation checkpoint:** `3e734de`; extension item editing and deletion
+- **Implementation checkpoint:** `813cacb`; sync-hotkey reliability and feedback
   are in the current worktree/next checkpoint.
 - **Intended integration target:** `refs/heads/main`. The target was fetched at
   `555b9f7`; fetch and reconcile again before integration. The original checkout
@@ -28,12 +28,22 @@ the matching desktop editor without silently replacing an existing draft.
 The workspace shortcut opens a searchable popup on tap and an ordered radial of
 up to eight user-selected favorites on hold. The same safe workspace-open flow
 checks other virtual desktops and preserves partial failures. A separate optional
-combined shortcut captures a workspace on one press or opens saved-browser sync
-on two; the prior separate actions remain available. New configurations include
-all three, while existing bindings are retained. Windows uses the existing single
+combined shortcut captures a workspace on one press or syncs the most recently
+linked browser window on two; the prior separate actions remain available. New
+configurations include all three, while existing bindings are retained. Windows uses the existing single
 hook; KDE uses the native physical-cycle companion. KDE's picker placement now
 checks the containing output and confirms the mapped geometry; it stays on the
 current virtual desktop and activity.
+
+The browser sync shortcut requests fresh snapshots from connected extensions,
+then writes only the most recently linked session/window destination. An absent,
+changed, ambiguous or competing live link requires review. Workspace hotkey
+sync only saves a unique matching workspace with unchanged window placement and
+fresh explicitly linked browser tabs; moved or resized windows go to review.
+Ownership generations and saved-store checks reject changes during capture.
+Successful syncs show a dismissible in-app notice; failures remain visible.
+The single/double-press interval is 500 ms on Windows and KDE. Physical keyboard
+verification remains a release gate.
 
 The candidate versions are aligned at 0.1.9. The release draft groups tested
 Linux distributions under KDE Plasma, and the build guide keeps the exact KWin
@@ -41,6 +51,13 @@ ABI and distribution-specific package requirements visible.
 
 ## Evidence
 
+- Sync-hotkey follow-up: 471 JavaScript tests and 227 Windows Rust tests passed;
+  nine Rust tests remain ignored. Coverage includes exact extension ownership,
+  stale/relinked sessions, competing live writers, queued shortcut requests,
+  success and failure feedback, and the double-press timing. Physical-key
+  and KDE runtime checks have not been repeated for this follow-up. Independent
+  review identified and verified fixes for stale snapshot ownership, an ABA
+  relink race, competing writers, hidden modal feedback, and dropped requests.
 - The follow-up extension changes link saved tabs to an explicit browser-session
   and window identity. Opening another set here changes that window's destination;
   a new window opened in the same browser profile has its own destination.

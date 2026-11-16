@@ -188,7 +188,7 @@ mod quick_focus_tests {
 struct Runtime {
     enabled: Mutex<bool>,
     control_busy: std::sync::atomic::AtomicBool,
-    control_request: Mutex<Option<serde_json::Value>>,
+    control_request: Mutex<std::collections::VecDeque<serde_json::Value>>,
     shortcut_error: Mutex<Option<String>>,
     workspace_io: Mutex<()>,
     restoring: std::sync::atomic::AtomicBool,
@@ -374,7 +374,7 @@ fn take_control_request(app: AppHandle) -> Result<Option<serde_json::Value>, Str
         .control_request
         .lock()
         .map_err(|e| e.to_string())?
-        .take())
+        .pop_front())
 }
 #[tauri::command]
 fn get_startup() -> Result<bool, String> {
@@ -480,61 +480,64 @@ async fn refresh_saved_browser(app: AppHandle, id: String) -> Result<SavedBrowse
     let [original] = before.items.as_slice() else {
         return Err("This saved browser cannot be refreshed.".into());
     };
-    let current = if original.window.id.is_empty() || original.window.pid == 0 {
-        None
-    } else {
-        match browser_bridge::current_browser_tabs(
-            app.clone(),
-            original.window.id.clone(),
-            original.window.pid,
-        )
-        .await
-        {
-            Ok(current) => current,
-            Err(error) => {
-                eprintln!("Could not refresh saved browser: {error}");
-                None
-            }
-        }
+    let current =
+        browser_bridge::current_saved_browser_tabs(app.clone(), id.clone(), original.clone())
+            .await?;
+    let (current_browser, version) = match current {
+        Some((browser, version, generation, client_id, window_id)) => (
+            Some(browser),
+            Some((version, generation, client_id, window_id)),
+        ),
+        None => (None, None),
     };
     let runtime = app.state::<Runtime>();
     let _guard = runtime.workspace_io.lock().map_err(|e| e.to_string())?;
-    let mut store = workspaces::load_saved_browsers(&app)?;
-    let profile = store
-        .profiles
-        .iter_mut()
-        .find(|profile| profile.id == id)
-        .ok_or("This saved browser no longer exists.")?;
-    let [item] = profile.items.as_mut_slice() else {
-        return Err("This saved browser cannot be refreshed.".into());
-    };
-    let unchanged = item.window.id == original.window.id
-        && item.window.pid == original.window.pid
-        && item.browser == original.browser;
-    let refreshed = if unchanged {
-        item.browser
+    let refresh = || -> Result<SavedBrowserRefresh, String> {
+        let mut store = workspaces::load_saved_browsers(&app)?;
+        let profile = store
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == id)
+            .ok_or("This saved browser no longer exists.")?;
+        let [item] = profile.items.as_mut_slice() else {
+            return Err("This saved browser cannot be refreshed.".into());
+        };
+        let unchanged = item.window.id == original.window.id
+            && item.window.pid == original.window.pid
+            && item.browser == original.browser;
+        let refreshed = if unchanged {
+            item.browser
+                .as_ref()
+                .zip(current_browser.as_ref())
+                .and_then(|(saved, current)| workspaces::refreshed_saved_browser(saved, current))
+        } else {
+            None
+        };
+        let was_refreshed = refreshed.is_some();
+        let changed = refreshed
             .as_ref()
-            .zip(current.as_ref())
-            .and_then(|(saved, current)| workspaces::refreshed_saved_browser(saved, current))
+            .is_some_and(|browser| item.browser.as_ref() != Some(browser));
+        if let Some(browser) = refreshed {
+            item.browser = Some(browser);
+        }
+        let result = SavedBrowserRefresh {
+            profile: profile.clone(),
+            refreshed: was_refreshed,
+        };
+        if changed {
+            workspaces::save_saved_browsers(&app, &store)?;
+            let _ = app.emit("warp-saved-browsers-updated", ());
+        }
+        Ok(result)
+    };
+    if let Some((version, generation, client_id, window_id)) = version {
+        app.state::<browser_bridge::Bridge>()
+            .with_current_destination(
+                &id, &version, generation, original, &client_id, window_id, refresh,
+            )
     } else {
-        None
-    };
-    let was_refreshed = refreshed.is_some();
-    let changed = refreshed
-        .as_ref()
-        .is_some_and(|browser| item.browser.as_ref() != Some(browser));
-    if let Some(browser) = refreshed {
-        item.browser = Some(browser);
+        refresh()
     }
-    let result = SavedBrowserRefresh {
-        profile: profile.clone(),
-        refreshed: was_refreshed,
-    };
-    if changed {
-        workspaces::save_saved_browsers(&app, &store)?;
-        let _ = app.emit("warp-saved-browsers-updated", ());
-    }
-    Ok(result)
 }
 
 #[tauri::command]
@@ -1125,6 +1128,8 @@ fn main() {
             browser_bridge::workspace_move_to_desktop,
             browser_bridge::browser_profiles,
             browser_bridge::current_browser_tabs,
+            browser_bridge::sync_last_linked_browser,
+            browser_bridge::sync_captured_workspace,
             browser_bridge::current_workspace_tabs,
             browser_bridge::update_saved_workspace_tabs,
             browser_bridge::set_bridge_enabled,

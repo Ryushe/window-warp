@@ -303,7 +303,7 @@ impl Picker {
 }
 
 // The second down must occur within this window; its release may be later.
-const SYNC_DOUBLE_WINDOW: Duration = Duration::from_millis(350);
+const SYNC_DOUBLE_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SyncAction {
@@ -1202,7 +1202,10 @@ mod sync_tests {
         assert_eq!(sync.deadline(start), None);
         let up = start + Duration::from_secs(2);
         sync.release(1, up, false);
-        assert_eq!(sync.take_due(up + Duration::from_millis(349)), None);
+        assert_eq!(
+            sync.take_due(up + SYNC_DOUBLE_WINDOW - Duration::from_millis(1)),
+            None
+        );
         assert_eq!(
             sync.take_due(up + SYNC_DOUBLE_WINDOW),
             Some(SyncAction::Workspace)
@@ -1216,7 +1219,7 @@ mod sync_tests {
         let mut sync = SyncGesture::default();
         sync.down(1, start);
         sync.release(1, start + Duration::from_millis(10), false);
-        sync.down(2, start + Duration::from_millis(359));
+        sync.down(2, start + Duration::from_millis(459));
         assert_eq!(sync.take_due(start + Duration::from_secs(2)), None);
         sync.release(2, start + Duration::from_secs(2), false);
         assert_eq!(

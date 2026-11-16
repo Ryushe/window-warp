@@ -1,4 +1,4 @@
-/* Workspace edits are drafts until Save succeeds. Captures never auto-save. */
+/* Workspace edits are drafts until Save succeeds. Unambiguous hotkey captures can sync directly. */
 (() => {
     const select = selector => document.querySelector(selector);
     const native = window.__TAURI__;
@@ -36,7 +36,8 @@
     let replacingSaved = false;
     let currentCapture = null;
     let latestCaptureId = 0;
-    let queuedWorkspaceRequest = null;
+    let queuedWorkspaceRequests = [];
+    let queuedBrowserSync = false;
     const queuedEditRequests = [];
     let browserUpdatePending = false;
     let browserUpdateSequence = 0;
@@ -450,8 +451,10 @@
     function editSavedWorkspace(id) {
         const profile = store?.profiles.find(item => item.id === id);
         if (!profile) { inlineStatus("#workspace-status", "That workspace is no longer available.", true); return; }
+        const interruptedSync = !!currentCapture?.autoCandidate;
         currentCapture = null;
         openDraft(clone(profile), id);
+        if (interruptedSync) inlineStatus("#workspace-editor-status", "Workspace sync was not saved because an edit is in progress. Finish it and try again.", true);
     }
     function requestWorkspaceEdit(card, profile) {
         if (!draft) { editSavedWorkspace(profile.id); return; }
@@ -509,12 +512,13 @@
             if (saveAfterCapture && draft && ![...draftCaptures].some(job => job.profile === draft)) {
                 saveAfterCapture = false;
                 saveWorkspace();
-            } else if (queuedWorkspaceRequest) {
-                const request = queuedWorkspaceRequest;
-                queuedWorkspaceRequest = null;
-                receiveWorkspaceRequest(request);
+            } else if (queuedWorkspaceRequests.length) {
+                receiveWorkspaceRequest(queuedWorkspaceRequests.shift());
             } else if (queuedEditRequests.length) {
                 receiveWorkspaceRequest(queuedEditRequests.shift());
+            } else if (queuedBrowserSync) {
+                queuedBrowserSync = false;
+                receiveWorkspaceRequest({action:"sync-browser"});
             } else if (pendingTabRefresh && draft) {
                 pendingTabRefresh = false;
                 refreshDraftTabs();
@@ -600,6 +604,7 @@
         render();
         const message = tabUpdateMessage(result.updated, result.unmatched, source?.name, result.failure);
         savedTabStatus(profile.id, result.updated ? `Saved: ${message}` : message, !result.updated);
+        if (result.updated) window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`${profile.name}: ${message}`}}));
     }
     function refreshSavedTabs(profile) {
         const run = async action => {
@@ -1672,6 +1677,7 @@
                 profile.id = editingId; next.profiles[index] = profile;
             } else next.profiles.push(profile);
             await persist(next);
+            if (editingId && replacingSaved) window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`Synced workspace ${profile.name}.`}}));
             draft = null;
             pendingDraftAction = null;
             select("#workspace-recapture").hidden = true;
@@ -1745,17 +1751,39 @@
         select("#workspace-hotkey-choice").scrollIntoView?.({block:"start"});
         focusWhenReady(() => { if (workspaceSurface === "choice") select("#workspace-hotkey-new").focus({preventScroll:true}); });
     }
+    function exactCapturedWorkspace(capture) {
+        if (!capture?.items?.length) return null;
+        const candidates = (store?.profiles || []).flatMap(profile => {
+            if (profile.platform !== capture.platform || profile.items.length !== capture.items.length) return [];
+            const used = new Set(), matches = [];
+            for (const item of profile.items) {
+                const possible = capture.items.map((current, index) => samePhysicalWindow(item, current) ? index : -1).filter(index => index >= 0 && !used.has(index));
+                if (possible.length !== 1) return [];
+                used.add(possible[0]); matches.push(possible[0]);
+            }
+            return [{profile, matches}];
+        });
+        return candidates.length === 1 ? candidates[0] : null;
+    }
     function receiveWorkspaceRequest(request) {
         showPage("workspaces");
         if (request.action === "open-workspaces" && request.capturing) inlineStatus("#workspace-status", "Capturing…");
         else if (["update-workspace", "workspace-capture-failed"].includes(request.action)) inlineStatus("#workspace-status", "");
         if (working) {
-            if (request.action === "sync-browser") inlineStatus("#workspace-status", "Finish the current operation, then try the browser sync shortcut again.", true);
+            if (request.action === "sync-browser") {
+                queuedBrowserSync = true;
+                inlineStatus("#workspace-status", "Browser sync will start after the current operation finishes.");
+            }
             if (["edit-workspace", "edit-saved-browser"].includes(request.action)) {
                 queuedEditRequests.push(request);
                 inlineStatus("#workspace-status", "Opening the editor after the current operation finishes.");
             }
-            if (["update-workspace", "workspace-capture-failed"].includes(request.action) && (!queuedWorkspaceRequest || (request.captureId || 0) >= (queuedWorkspaceRequest.captureId || 0))) queuedWorkspaceRequest = request;
+            if (["update-workspace", "workspace-capture-failed"].includes(request.action)) {
+                const id = request.captureId || 0;
+                const queuedId = queuedWorkspaceRequests.at(-1)?.captureId || 0;
+                if (id > queuedId) queuedWorkspaceRequests = [];
+                if (!queuedWorkspaceRequests.length || id >= queuedId) queuedWorkspaceRequests.push(request);
+            }
             return;
         }
         perform(async () => {
@@ -1815,6 +1843,12 @@
                         if (currentCapture?.id === id) { currentCapture = null; pendingCapture = null; }
                     });
                 } else if (!store.profiles.length) finishHotkeyChoice("new");
+                else if (!selectingWorkspaceItems && exactCapturedWorkspace(request.capture.profile)) {
+                    currentCapture.autoCandidate = exactCapturedWorkspace(request.capture.profile).profile.id;
+                    displayWorkspaceSurface("library");
+                    select("#workspace-capture-pending-message").textContent = "Syncing the matching workspace…";
+                    select("#workspace-capture-pending").hidden = false;
+                }
                 else showCaptureChoices();
                 return;
             }
@@ -1827,6 +1861,45 @@
                 if (currentCapture.draftJob) {
                     finishDraftCapture(currentCapture.draftJob, request.capture.profile);
                     currentCapture = null; pendingCapture = null;
+                    return;
+                }
+                if (currentCapture.autoCandidate) {
+                    if (draft || selectingWorkspaceItems) {
+                        currentCapture = null; pendingCapture = null;
+                        select("#workspace-capture-pending").hidden = true;
+                        inlineStatus(draft ? "#workspace-editor-status" : "#workspace-status", "Workspace sync was not saved because an edit is in progress. Finish it and try again.", true);
+                        return;
+                    }
+                    if (pendingSavedTabRefreshes.has(currentCapture.autoCandidate)) {
+                        showCaptureChoices();
+                        inlineStatus("#workspace-hotkey-status", "Browser tabs are already updating for this workspace. Wait for that update, then review and save.");
+                        return;
+                    }
+                    const candidate = exactCapturedWorkspace(request.capture.profile);
+                    if (candidate?.profile.id === currentCapture.autoCandidate) {
+                        try {
+                            const next = await native.core.invoke("sync_captured_workspace", {workspaceId:candidate.profile.id, capture:clone(request.capture.profile), expected:clone(store)});
+                            if (!next) {
+                                showCaptureChoices();
+                                inlineStatus("#workspace-hotkey-status", "Review the workspace before saving; some windows or browser tabs could not be identified.");
+                                return;
+                            }
+                            store = next;
+                            render();
+                            await refreshWorkspaceLocations();
+                            currentCapture = null; pendingCapture = null;
+                            select("#workspace-capture-pending").hidden = true;
+                            displayWorkspaceSurface("library");
+                            inlineStatus("#workspace-status", `Synced workspace ${candidate.profile.name}.`);
+                            window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`Synced workspace ${candidate.profile.name}.`}}));
+                        } catch (error) {
+                            showCaptureChoices();
+                            inlineStatus("#workspace-hotkey-status", `Could not sync automatically: ${errorText(error)} Review and try again.`, true);
+                        }
+                    } else {
+                        showCaptureChoices();
+                        inlineStatus("#workspace-hotkey-status", "Review the workspace before saving; some windows or browser tabs could not be identified.");
+                    }
                     return;
                 }
                 if (choice) finishHotkeyChoice(choice.mode, choice.targetId);

@@ -54,19 +54,23 @@ pub fn is_control(action: &str) -> bool {
     )
 }
 
-// A second editor press can arrive while the first is still opening the
-// popup. Preserve those presses until the opening operation finishes.
+// Preserve editor presses while its popup opens and a browser sync requested
+// while another control action is still running.
 #[derive(Default)]
 struct ControlQueue {
     editor_active: bool,
     pending_editor: usize,
+    pending_browser_sync: bool,
 }
 
 impl ControlQueue {
-    fn start(&mut self, busy: &AtomicBool, editor: bool) -> bool {
+    fn start(&mut self, busy: &AtomicBool, editor: bool, browser_sync: bool) -> bool {
         if busy.swap(true, Ordering::SeqCst) {
             if editor && self.editor_active {
                 self.pending_editor = self.pending_editor.saturating_add(1);
+            }
+            if browser_sync {
+                self.pending_browser_sync = true;
             }
             return false;
         }
@@ -82,9 +86,19 @@ impl ControlQueue {
         true
     }
 
+    fn next_browser_sync(&mut self) -> bool {
+        if !self.pending_browser_sync {
+            return false;
+        }
+        self.pending_browser_sync = false;
+        self.editor_active = false;
+        true
+    }
+
     fn clear(&mut self, busy: &AtomicBool) {
         self.editor_active = false;
         self.pending_editor = 0;
+        self.pending_browser_sync = false;
         busy.store(false, Ordering::SeqCst);
     }
 }
@@ -92,6 +106,7 @@ impl ControlQueue {
 static CONTROL_QUEUE: Mutex<ControlQueue> = Mutex::new(ControlQueue {
     editor_active: false,
     pending_editor: 0,
+    pending_browser_sync: false,
 });
 static WORKSPACE_CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static WORKSPACE_ENRICHMENT: Mutex<()> = Mutex::new(());
@@ -107,7 +122,7 @@ fn publish_workspace(
     if WORKSPACE_CAPTURE_SEQUENCE.load(Ordering::SeqCst) != sequence {
         return Ok(());
     }
-    *pending = Some(request);
+    pending.push_back(request);
     drop(pending);
     if show {
         crate::show(app);
@@ -189,10 +204,10 @@ pub fn edit_workspace_item(app: &AppHandle, id: &str, saved_browser: bool) -> Re
 fn show_workspace_request(app: &AppHandle, request: serde_json::Value) -> Result<(), String> {
     let runtime = app.state::<crate::Runtime>();
     let mut pending = runtime.control_request.lock().map_err(|e| e.to_string())?;
-    if pending.is_some() {
+    if !pending.is_empty() {
         return Err("Window Warp is handling another request. Try again.".into());
     }
-    *pending = Some(request);
+    pending.push_back(request);
     drop(pending);
     crate::show(app);
     app.emit("warp-control", ()).map_err(|e| e.to_string())?;
@@ -222,7 +237,11 @@ pub fn dispatch(app: &AppHandle, action: &str) {
     let needs_capture_slot = action != "toggle-pause";
     if needs_capture_slot {
         let mut queue = CONTROL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if !queue.start(&runtime.control_busy, action == "open-editor") {
+        if !queue.start(
+            &runtime.control_busy,
+            action == "open-editor",
+            action == "sync-browser",
+        ) {
             return;
         }
     }
@@ -238,7 +257,16 @@ pub fn dispatch(app: &AppHandle, action: &str) {
             if let Err(error) = run(&app, &action) {
                 let _ = app.emit("warp-error", error);
                 crate::show(&app);
-                // A failed operation should not replay queued editor presses.
+                // Do not replay editor presses after a failed popup, but keep
+                // an independent browser sync requested in the meantime.
+                if needs_capture_slot {
+                    let mut queue = CONTROL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.pending_editor = 0;
+                    if queue.next_browser_sync() {
+                        action = "sync-browser".to_string();
+                        continue;
+                    }
+                }
                 break;
             }
             if !needs_capture_slot {
@@ -247,6 +275,8 @@ pub fn dispatch(app: &AppHandle, action: &str) {
             let mut queue = CONTROL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             if queue.next_editor() {
                 action = "open-editor".to_string();
+            } else if queue.next_browser_sync() {
+                action = "sync-browser".to_string();
             } else {
                 // Disarm under the lock: a new dispatch must not have its
                 // busy flag cleared by this worker's Drop implementation.
@@ -339,10 +369,11 @@ fn run(app: &AppHandle, action: &str) -> Result<(), String> {
         "sync-browser" => json!({"action":action}),
         _ => return Err("Unknown application shortcut.".into()),
     };
-    *app.state::<crate::Runtime>()
+    app.state::<crate::Runtime>()
         .control_request
         .lock()
-        .map_err(|e| e.to_string())? = Some(request);
+        .map_err(|e| e.to_string())?
+        .push_back(request);
     crate::show(app);
     app.emit("warp-control", ()).map_err(|e| e.to_string())?;
     Ok(())
@@ -360,15 +391,15 @@ mod tests {
         let mut queue = ControlQueue::default();
 
         assert!(
-            queue.start(&busy, true),
+            queue.start(&busy, true, false),
             "first press starts opening the popup"
         );
         assert!(
-            !queue.start(&busy, true),
+            !queue.start(&busy, true, false),
             "second press must wait until opening finishes"
         );
         assert!(
-            !queue.start(&busy, true),
+            !queue.start(&busy, true, false),
             "a third distinct press is also preserved"
         );
         assert!(
@@ -379,7 +410,10 @@ mod tests {
         assert!(!queue.next_editor());
         queue.clear(&busy);
         assert!(!busy.load(Ordering::SeqCst));
-        assert!(queue.start(&busy, true), "later presses can start normally");
+        assert!(
+            queue.start(&busy, true, false),
+            "later presses can start normally"
+        );
     }
 
     #[test]
@@ -387,17 +421,39 @@ mod tests {
         let busy = AtomicBool::new(false);
         let mut queue = ControlQueue::default();
 
-        assert!(queue.start(&busy, false));
-        assert!(!queue.start(&busy, true));
+        assert!(queue.start(&busy, false, false));
+        assert!(!queue.start(&busy, true, false));
         assert!(!queue.next_editor());
         queue.clear(&busy);
-        assert!(queue.start(&busy, true));
-        assert!(!queue.start(&busy, false));
+        assert!(queue.start(&busy, true, false));
+        assert!(!queue.start(&busy, false, false));
         assert!(
             !queue.next_editor(),
             "other controls keep their existing busy behavior"
         );
         queue.clear(&busy);
+    }
+
+    #[test]
+    fn browser_sync_waits_for_a_busy_control_and_coalesces_repeats() {
+        let busy = AtomicBool::new(false);
+        let mut queue = ControlQueue::default();
+
+        assert!(queue.start(&busy, true, false));
+        assert!(!queue.start(&busy, false, true));
+        assert!(!queue.start(&busy, false, true));
+        assert!(!queue.start(&busy, true, false));
+        assert!(queue.next_editor());
+        assert!(!queue.next_editor());
+        assert!(queue.next_browser_sync());
+        assert!(!queue.next_browser_sync());
+        assert!(!queue.start(&busy, true, false));
+        assert!(
+            !queue.next_editor(),
+            "editor presses are not queued during browser sync"
+        );
+        queue.clear(&busy);
+        assert!(queue.start(&busy, false, true));
     }
 
     fn window(app_id: &str, title: &str) -> WindowInfo {

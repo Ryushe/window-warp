@@ -128,7 +128,8 @@ test("the comparison follows browser tabs that arrive after an update draft open
     saved.items[0].browser = {kind:"firefox",tabs:[{url:"https://before.test/",title:"Before"}],activeTab:1};
     const initial = structuredClone(saved), enriched = structuredClone(saved);
     enriched.items[0].browser.tabs = [{url:"https://later.test/",title:"Loaded"}];
-    const e = await editor({profiles:[saved]});
+    const duplicate = structuredClone(saved); duplicate.id = "other";
+    const e = await editor({profiles:[saved,duplicate]});
     const send = (capturing, profile) => e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request", {detail:{action:"update-workspace",captureId:1,capturing,capture:{profile,suggestedId:"work"}}}));
     send(true, initial); await tick(); await e.click("#workspace-hotkey-update");
     const comparison = e.document.querySelector("#workspace-comparison");
@@ -1047,7 +1048,7 @@ test("profile picker shows matching names without exposing duplicate paths", asy
     assert.equal(e.stored().profiles[0].items[0].browser.profilePath, 'C:\\Profiles\\work');
 });
 
-async function editor({profiles = [], savedBrowsers = null, failBrowserDeletes = [], failWorkspaceDelete = false, browserProfiles = [], browserSessions = [], browserSessionError = null, currentBrowserTabs = null, currentWorkspaceTabs = [], currentWorkspaceTabsByDesktop = {}, savedTabUpdates = [], savedTabUpdatesByDesktop = {}, savedTabGate = null, captureInitial = null, captureEnrichment = null, captureEnrichmentGate = null, pickedWindow = null, openWindows = [], openWindowsGate = null, openWindowsError = null, locationsByWorkspace = {}, openLocationsByWorkspace = {}, locationFailures = {}, tabFailure = "windowNotMatched", failSavedDesktop = null, bridgeStatus = {enabled:false}, desktopWorkspace = null, positionResults = [], monitors = [{x:0,y:0,width:1920,height:1080}], monitorOptions = [], displaySettings = {}, currentPlatform = "linux", failSave = false, failLoad = false, prepareImport = p => p, timers = {setTimeout:()=>1,clearTimeout:()=>{}}} = {}) {
+async function editor({profiles = [], savedBrowsers = null, failBrowserDeletes = [], failWorkspaceDelete = false, browserProfiles = [], browserSessions = [], browserSessionError = null, currentBrowserTabs = null, currentWorkspaceTabs = [], currentWorkspaceTabsByDesktop = {}, savedTabUpdates = [], savedTabUpdatesByDesktop = {}, savedTabGate = null, autoSyncStore = null, captureInitial = null, captureEnrichment = null, captureEnrichmentGate = null, pickedWindow = null, openWindows = [], openWindowsGate = null, openWindowsError = null, locationsByWorkspace = {}, openLocationsByWorkspace = {}, locationFailures = {}, tabFailure = "windowNotMatched", failSavedDesktop = null, bridgeStatus = {enabled:false}, desktopWorkspace = null, positionResults = [], monitors = [{x:0,y:0,width:1920,height:1080}], monitorOptions = [], displaySettings = {}, currentPlatform = "linux", failSave = false, failLoad = false, prepareImport = p => p, timers = {setTimeout:()=>1,clearTimeout:()=>{}}} = {}) {
     const {window,document} = parseHTML(html);
     Object.defineProperty(window.HTMLSelectElement.prototype,"value", {configurable:true,
         get(){return this.querySelector("option[selected]")?.value ?? this.querySelector("option")?.value;},
@@ -1096,6 +1097,7 @@ async function editor({profiles = [], savedBrowsers = null, failBrowserDeletes =
         if (command === "workspace_open_windows") { if (openWindowsGate) await openWindowsGate; if (openWindowsError) throw openWindowsError; return structuredClone(openWindows); }
         if (command === "prepare_workspace_import") return prepareImport(structuredClone(args.profile));
         if (command === "save_workspaces") {if(failSave || (failWorkspaceDelete && args.store.profiles.length < stored.profiles.length)) throw "Disk is read-only"; stored=structuredClone(args.store); return structuredClone(stored);}
+        if (command === "sync_captured_workspace") {if(failSave) throw "Disk is read-only"; if (!autoSyncStore) return null; stored=structuredClone(autoSyncStore); return structuredClone(stored);}
         if (command === "restore_workspace") return [{label:"Fixture",restored:false,launched:false,error:"Missing app"}];
         if (command === "cancel_workspace_restore") return;
         throw new Error(command);
@@ -1213,6 +1215,122 @@ test("browser sync shortcut keeps a workspace draft and opens its browser action
     assert.equal(e.document.querySelector("#workspace-draft-banner").hidden,false);
     await e.click("#workspace-resume-draft");
     assert.equal(e.document.querySelector("#workspace-name").value,"Unsaved draft");
+});
+
+test("browser sync waits for a busy workspace operation", async () => {
+    const e=await editor({profiles:[profile("a","Research")]});
+    let release;
+    e.setWorkspaceReadGate(new Promise(resolve=>{release=resolve;}));
+    let requested=0;
+    e.window.addEventListener("warp-browser-sync-request",()=>requested++);
+    e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"edit-workspace",id:"a"}}));
+    await tick();
+    e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"sync-browser"}}));
+    e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"sync-browser"}}));
+    assert.equal(requested,0);
+    release(); await tick(); await tick(); await tick();
+    assert.equal(requested,1);
+});
+
+test("a busy workspace UI keeps both stages of an automatic capture", async () => {
+    const saved=profile("a","Research");
+    Object.assign(saved.items[0].window,{id:"window",pid:42});
+    const e=await editor({profiles:[saved],autoSyncStore:{version:1,profiles:[saved]}});
+    let release;
+    e.setWorkspaceReadGate(new Promise(resolve=>{release=resolve;}));
+    e.window.dispatchEvent(new e.window.Event("warp-workspaces-updated"));
+    await tick();
+    const send=capturing=>e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"update-workspace",captureId:12,capturing,capture:{profile:structuredClone(saved),suggestedId:"a"}}}));
+    send(true); send(false);
+    release(); await tick(); await tick(); await tick(); await tick();
+    assert.equal(e.calls.filter(call=>call.command==="sync_captured_workspace").length,1);
+});
+
+test("workspace shortcut syncs a unique exact capture and preserves launch settings", async () => {
+    const saved=profile("a","Research");
+    Object.assign(saved.items[0].window,{id:"firefox-window",pid:42,appId:"firefox.exe"});
+    saved.items[0].launch.args=["--custom"];
+    saved.items[0].browser={kind:"firefox",profilePath:"profile-a",profileName:"A",tabs:[{url:"https://old.test/",title:"Old"}],activeTab:1};
+    const capture=structuredClone(saved);
+    capture.items[0].browser.tabs=[{url:"https://new.test/",title:"New"}];
+    capture.items[0].launch.args=[];
+    const updated=structuredClone(saved);
+    updated.items[0].browser.tabs=structuredClone(capture.items[0].browser.tabs);
+    const e=await editor({profiles:[saved],autoSyncStore:{version:1,profiles:[updated]}});
+    const notices=[];
+    e.window.addEventListener("warp-sync-complete",event=>notices.push(event.detail.message));
+    const send=capturing=>e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"update-workspace",captureId:7,capturing,capture:{profile:capture,suggestedId:"a"}}}));
+    send(true); await tick();
+    assert.equal(e.calls.some(call=>call.command==="save_workspaces"),false);
+    send(false); await tick(); await tick();
+    assert.equal(e.stored().profiles[0].items[0].window.rect.x,saved.items[0].window.rect.x);
+    assert.deepEqual(e.stored().profiles[0].items[0].launch.args,["--custom"]);
+    assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url,"https://new.test/");
+    assert.equal(e.calls.filter(call=>call.command==="sync_captured_workspace").length,1);
+    assert.deepEqual(notices,["Synced workspace Research."]);
+});
+
+test("workspace shortcut requires review if browser tabs cannot be identified", async () => {
+    const saved=profile("a","Research");
+    Object.assign(saved.items[0].window,{id:"firefox-window",pid:42,appId:"firefox.exe"});
+    saved.items[0].browser={kind:"firefox",profilePath:"profile-a",tabs:[{url:"https://old.test/",title:"Old"}],activeTab:1};
+    const capture=structuredClone(saved); delete capture.items[0].browser;
+    const e=await editor({profiles:[saved]});
+    const send=capturing=>e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"update-workspace",captureId:8,capturing,capture:{profile:capture,suggestedId:"a"}}}));
+    send(true); await tick(); send(false); await tick(); await tick();
+    assert.equal(e.calls.filter(call=>call.command==="sync_captured_workspace").length,1);
+    assert.equal(e.document.querySelector("#workspace-hotkey-choice").hidden,false);
+    assert.match(e.document.querySelector("#workspace-hotkey-status").textContent,/could not be identified/);
+    assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url,"https://old.test/");
+});
+
+test("workspace auto-sync waits for an existing tab update instead of reporting a save", async () => {
+    const saved=profile("a","Research");
+    Object.assign(saved.items[0].window,{id:"window",pid:42,appId:"firefox.exe"});
+    saved.items[0].browser={kind:"firefox",profilePath:"profile-a",tabs:[{url:"https://old.test/",title:"Old"}],activeTab:1};
+    const source={id:"desktop",name:"Desktop",current:true,windowCount:1,browserCount:1,browserTitles:["Firefox"],ambiguous:false};
+    let release; const savedTabGate=new Promise(resolve=>{release=resolve;});
+    const e=await editor({profiles:[saved],locationsByWorkspace:{a:[source]},savedTabGate,savedTabUpdates:[{index:0,browser:saved.items[0].browser}]});
+    await e.click('[data-action="refresh-tabs"]');
+    const send=capturing=>e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"update-workspace",captureId:11,capturing,capture:{profile:structuredClone(saved),suggestedId:"a"}}}));
+    send(true); await tick(); send(false); await tick();
+    assert.equal(e.calls.some(call=>call.command==="save_workspaces"),false);
+    assert.match(e.document.querySelector("#workspace-hotkey-status").textContent,/already updating/);
+    release(); await tick(); await tick();
+});
+
+test("workspace shortcut does not auto-save an ambiguous or failed sync", async () => {
+    const saved=profile("a","Research");
+    Object.assign(saved.items[0].window,{id:"window",pid:42});
+    const capture=structuredClone(saved);
+    const other=structuredClone(saved); other.id="b"; other.name="Other";
+    const ambiguous=await editor({profiles:[saved,other]});
+    const send=(e,capturing)=>e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"update-workspace",captureId:9,capturing,capture:{profile:capture,suggestedId:"a"}}}));
+    send(ambiguous,true); await tick(); send(ambiguous,false); await tick();
+    assert.equal(ambiguous.calls.some(call=>call.command==="save_workspaces"),false);
+    assert.equal(ambiguous.document.querySelector("#workspace-hotkey-choice").hidden,false);
+    const failed=await editor({profiles:[saved],failSave:true});
+    const notices=[];
+    failed.window.addEventListener("warp-sync-complete",event=>notices.push(event.detail.message));
+    send(failed,true); await tick(); send(failed,false); await tick(); await tick();
+    assert.equal(failed.document.querySelector("#workspace-hotkey-choice").hidden,false);
+    assert.match(failed.document.querySelector("#workspace-hotkey-status").textContent,/Disk is read-only/);
+    assert.deepEqual(notices,[]);
+});
+
+test("workspace auto-sync does not overwrite a draft opened during capture", async () => {
+    const saved=profile("a","Research");
+    Object.assign(saved.items[0].window,{id:"window",pid:42});
+    const capture=structuredClone(saved);
+    const e=await editor({profiles:[saved]});
+    const send=capturing=>e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"update-workspace",captureId:10,capturing,capture:{profile:capture,suggestedId:"a"}}}));
+    send(true); await tick();
+    await e.click('[data-action="edit"]');
+    e.input("#workspace-name","Unsaved draft");
+    send(false); await tick(); await tick();
+    assert.equal(e.calls.some(call=>call.command==="save_workspaces"),false);
+    assert.equal(e.document.querySelector("#workspace-name").value,"Unsaved draft");
+    assert.match(e.document.querySelector("#workspace-editor-status").textContent,/edit is in progress/);
 });
 
 test("workspace hotkey prompts before replacing an existing draft", async () => {

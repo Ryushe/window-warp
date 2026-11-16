@@ -21,6 +21,7 @@
     let browserEdit = null;
     let deletingBrowser = false;
     let refreshPending = false;
+    let hotkeySyncing = false;
     let request = 0;
     const expandedBrowsers = new Set();
     const syncingBrowsers = new Set();
@@ -313,6 +314,7 @@
                     if (!result.refreshed) throw new Error("Could not identify the open browser window. Use Sync tabs beside this browser in the extension.");
                     await refresh({profileId:profile.id,action:"sync"});
                     feedback(`Synced ${profile.name}.`);
+                    window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`Synced ${profile.name}.`}}));
                 } finally {
                     syncingBrowsers.delete(profile.id);
                     const current=[...list.children].find(card=>card.dataset.profileId===profile.id)?.querySelector('[data-action="sync"]');
@@ -423,6 +425,31 @@
         openBrowserEdit(profile, card.querySelector('[data-action="edit"]'));
     });
     window.addEventListener("warp-browser-sync-request", async () => {
+        if (hotkeySyncing) return;
+        if (browserEdit || destination || deletingBrowser) {
+            const message = "Finish or cancel this edit before using the sync shortcut.";
+            if (browserEdit) editorFeedback(message, true);
+            else if (destination) dialogFeedback(message, true);
+            else feedback("Wait for the browser deletion to finish, then use the sync shortcut.", true);
+            return;
+        }
+        closeChoice();
+        hotkeySyncing = true;
+        try {
+            feedback("Syncing the last linked browser…");
+            const name = await native.core.invoke("sync_last_linked_browser");
+            if (name) {
+                feedback(`Synced ${name}.`);
+                window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`Synced ${name}.`}}));
+                await refresh();
+                return;
+            }
+            feedback("No linked browser window found. Open or select a saved browser in the extension, then try again.");
+        } catch (error) {
+            feedback(String(error).replace(/^Error:\s*/i, ""), true);
+        } finally {
+            hotkeySyncing = false;
+        }
         await refresh();
         const target=list.querySelector('[data-action="sync"]') || document.querySelector("#saved-browsers-heading");
         if (!target.hasAttribute("tabindex") && target.tagName === "H2") target.tabIndex=-1;

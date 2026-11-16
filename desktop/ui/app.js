@@ -94,6 +94,19 @@ $("#app-alert-dismiss").addEventListener("click", () => {
     window.WarpErrorTimer.cancel(alert);
     alert.hidden = true;
 });
+window.addEventListener("warp-sync-complete", event => {
+    const text = event.detail?.message;
+    if (!text) return;
+    const notice = $("#sync-notice");
+    $("#sync-notice-text").textContent = text;
+    notice.hidden = false;
+    window.WarpErrorTimer.start(notice, () => { notice.hidden = true; });
+});
+$("#sync-notice-dismiss").addEventListener("click", () => {
+    const notice = $("#sync-notice");
+    window.WarpErrorTimer.cancel(notice);
+    notice.hidden = true;
+});
 function updateShortcutSelection() {
     const bindings = config?.bindings || [];
     if (!bindings.length && selectingBindings) { selectingBindings = false; selectedBindings.clear(); $("#confirm-remove-shortcuts").hidden = true; }
@@ -373,16 +386,18 @@ function receiveControl() {
     if (!config || busy) return;
     perform(async () => {
         controlPending = false;
-        const request = await native.core.invoke("take_control_request");
-        if (!request) return;
-        if (request.action !== "open-editor") {
-            window.dispatchEvent(new window.CustomEvent("warp-workspace-request", {detail:request}));
-            return;
+        while (true) {
+            const request = await native.core.invoke("take_control_request");
+            if (!request) break;
+            if (request.action !== "open-editor") {
+                window.dispatchEvent(new window.CustomEvent("warp-workspace-request", {detail:request}));
+                continue;
+            }
+            if (!request.window) { message("No active app was available. Focus an application window, then press the shortcut again.", true); continue; }
+            const app = request.window.appId || request.window.path?.split(/[\\/]/).pop() || request.window.desktopId;
+            if (!app) { message("This window has no usable app identifier.", true); continue; }
+            openQuick(app);
         }
-        if (!request.window) { message("No active app was available. Focus an application window, then press the shortcut again.", true); return; }
-        const app = request.window.appId || request.window.path?.split(/[\\/]/).pop() || request.window.desktopId;
-        if (!app) { message("This window has no usable app identifier.", true); return; }
-        openQuick(app);
     });
 }
 function appBindingIndex(app) {

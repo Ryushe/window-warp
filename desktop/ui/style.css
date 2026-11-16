@@ -194,6 +194,10 @@ label { display: flex; flex-direction: column; gap: 6px; color: var(--muted); fo
 .app-alert { position: fixed; right: 24px; bottom: 24px; z-index: 20; display: flex; align-items: flex-start; gap: 14px; max-width: min(440px, calc(100vw - 48px)); padding: 14px 16px; border: 1px solid var(--danger); border-radius: 14px; background: var(--raised); color: var(--text); box-shadow: var(--shadow); font-size: 13px; line-height: 1.5; }
 .app-alert strong { color: var(--danger); }
 .app-alert button { flex: none; margin: -4px -6px -4px 0; padding: 4px 8px; border: 0; background: transparent; font-size: 18px; line-height: 1; }
+.sync-notice { position: fixed; right: 24px; top: 24px; z-index: 20; display: flex; align-items: center; gap: 12px; max-width: min(440px, calc(100vw - 48px)); padding: 12px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--raised); color: var(--text); box-shadow: var(--shadow); font-size: 13px; line-height: 1.5; }
+.sync-notice-icon { color: var(--on); font-size: 17px; font-weight: 700; }
+.sync-notice #sync-notice-text { min-width: 0; overflow-wrap: anywhere; }
+.sync-notice button { flex: none; margin: -4px -6px -4px 0; padding: 4px 8px; border: 0; background: transparent; font-size: 18px; line-height: 1; }
 .shortcut-tools { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-bottom: 16px; }
 .search-field { flex: 1 1 240px; max-width: 360px; }
 .search-field input { background: var(--raised); }
