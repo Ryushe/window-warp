@@ -209,8 +209,10 @@ The owning branch is `codex/window-warp-018-followup` in the existing task
 worktree, based on `977c7a3cef4d7002c8246353f8ec27220df6286a`. The intended
 integration target is `origin/main`; a read-only remote check found
 `555b9f7ce244457353984d12dd9f8f62c4e48ba4` and confirmed that it is an
-ancestor of the candidate. No integration, push, tag, store submission, or
-release publication is authorized by this checkpoint.
+ancestor of the candidate. The implementation checkpoint is
+`acece5b0b8e17c383c12ffb15ede851d8dc00c38`; a build from that checkpoint
+matched the staged Windows executable. No integration, push, tag, store
+submission, or release publication is authorized by this checkpoint.
 
 This increment retains opener results by operation ID, asks the user to choose
 an explicitly reviewed desktop browser window without exposing its title to the
