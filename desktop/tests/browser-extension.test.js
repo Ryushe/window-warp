@@ -7,6 +7,7 @@ import {parseHTML} from "linkedom";
 
 const source = fs.readFileSync(new URL("../browser-extension/common/background.js", import.meta.url), "utf8");
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const captureCandidate = {id:"native-42",pid:123,revision:"native-rev",title:"PRIVATE WINDOW TITLE",appId:"firefox",path:"/usr/bin/firefox",rect:{x:120,y:30,width:900,height:700},monitor:1,monitorName:"Main display"};
 function event() { return {listeners:[],addListener(fn){this.listeners.push(fn);}}; }
 async function fixture(firefox = false, {installType = "development", version = "0.1.1", marker = "fixture-installation", initialData = {}, sessionData = null, uuidValue = "fixture", onSet = null, onGet = null, waitForPoll = true} = {}) {
     const data = {enabled:true,pairing:"43871:0123456789abcdef0123456789abcdef",profilePath:"/profiles/work",profileName:"Work",clientId:"fixture",...initialData};
@@ -374,6 +375,76 @@ test("status identifies a window without sending its titles or tabs", async () =
     assert.equal(e.windowReads,before);
     assert.deepEqual(request.windows,[{id:7,title:"",x:10,y:20,width:800,height:600,activeTab:0,tabs:[]}]);
     assert.doesNotMatch(JSON.stringify(request),/Private title|private\.test/);
+});
+for (const firefox of [false,true]) {
+    test(`${firefox ? "Firefox" : "Chromium"} candidate discovery sends only the selected window metadata`, async () => {
+        const e=await fixture(firefox), reads=[];
+        e.server.candidates=[captureCandidate];
+        e.api.windows.getAll=async()=>{throw new Error("Other windows must not be enumerated");};
+        e.api.windows.get=async (id,options)=>{
+            reads.push({id,populate:options.populate});
+            return {id,type:"normal",incognito:false,left:10,top:20,width:800,height:600,title:"Private title",tabs:[{url:"https://private.test/"}]};
+        };
+        const result=await e.send("capture-candidates",{windowId:7});
+        const request=e.calls.findLast(call=>call.body.action==="capture-candidates").body;
+        assert.deepEqual(reads,[{id:7,populate:false}]);
+        assert.deepEqual(request.windows,[{id:7,title:"",x:10,y:20,width:800,height:600,activeTab:0,tabs:[]}]);
+        assert.doesNotMatch(JSON.stringify(request),/Private title|private\.test/);
+        assert.equal(request.windowId,7);
+        assert.deepEqual(JSON.parse(JSON.stringify(result.candidates)),[captureCandidate]);
+    });
+    for (const action of ["save-browser","save-workspace"]) {
+        test(`${firefox ? "Firefox" : "Chromium"} ${action} reads and sends only the chosen browser window`, async () => {
+            const e=await fixture(firefox), reads=[];
+            e.api.windows.getAll=async()=>{throw new Error("Other windows must not be enumerated");};
+            e.api.windows.get=async (id,options)=>{
+                reads.push({id,populate:options.populate});
+                if (id!==9) throw new Error("Wrong browser window");
+                return {id:9,type:"normal",incognito:false,left:1,top:2,width:700,height:500,tabs:[{id:91,active:true,url:"https://selected.test/",title:"Selected"}]};
+            };
+            const nativeWindow={id:"native-42",pid:123,revision:"native-rev"};
+            await e.send(action,{name:"Selected tabs",windowId:9,makeCurrent:true,nativeWindow});
+            const request=e.calls.findLast(call=>call.body.action===action).body;
+            assert.deepEqual(reads,[{id:9,populate:true}]);
+            assert.deepEqual(request.windows,[{id:9,title:"Selected",x:1,y:2,width:700,height:500,activeTab:1,tabs:[{url:"https://selected.test/",title:"Selected"}]}]);
+            assert.deepEqual(request.nativeWindow,nativeWindow);
+            assert.equal(request.windowId,9);
+        });
+    }
+}
+for (const firefox of [false,true]) {
+    test(`${firefox ? "Firefox" : "Chromium"} persists opening and completion before replying without forwarding the label`, async () => {
+        const e=await fixture(firefox);
+        e.server.operationId="open-123";
+        const started=await e.send("open-workspace",{workspaceId:"focus",operationLabel:"Focus"});
+        const request=e.calls.findLast(call=>call.body.action==="open-workspace").body;
+        assert.equal(request.workspaceId,"focus");
+        assert.equal(Object.hasOwn(request,"operationLabel"),false);
+        assert.equal(started.operationId,"open-123");
+        const key="warpPendingOperation:open-123";
+        assert.equal(e.data[key].name,"Focus");
+        assert.equal(e.data[key].action,"open-workspace");
+        e.server.done=true; e.server.failed=1;
+        const result=await e.send("operation-status",{operationId:"open-123"});
+        assert.equal(result.done,true);
+        assert.equal(e.data[key].result.failed,1);
+        e.server.error="A window failed to start.";
+        await e.send("operation-status",{operationId:"open-123"});
+        assert.equal(e.data[key].result.error,"A window failed to start.");
+    });
+}
+test("opening persistence failure is reported without hiding the started operation", async () => {
+    const e=await fixture(false,{onSet:values=>{if(Object.keys(values).some(key=>key.startsWith("warpPendingOperation:"))) throw new Error("Storage unavailable");}});
+    e.server.operationId="open-456";
+    const started=await e.send("open-saved-browser",{savedBrowserId:"saved",operationLabel:"Reading"});
+    assert.equal(started.operationId,"open-456");
+    assert.match(started.persistenceWarning,/may be lost/i);
+    e.data["warpPendingOperation:open-456"]={operationId:"open-456",name:"Reading",action:"open-saved-browser"};
+    e.server.done=true;
+    const completed=await e.send("operation-status",{operationId:"open-456"});
+    assert.equal(completed.done,true);
+    assert.match(completed.persistenceWarning,/may be lost/i);
+    assert.equal(e.data["warpPendingOperation:open-456"].result,undefined);
 });
 test("window bindings use the browser session and are forgotten on close", async () => {
     const sessionData={};
@@ -834,7 +905,7 @@ test("sync elsewhere requires a workspace, browser window, and replacement confi
 test("a browser can pair and be saved when no workspace exists", async () => {
     const html=fs.readFileSync(new URL("../browser-extension/common/popup.html",import.meta.url),"utf8");
     const popup=fs.readFileSync(new URL("../browser-extension/common/popup.js",import.meta.url),"utf8");
-    const {window,document}=parseHTML(html), data={enabled:false,pairing:"",liveSharing:false}, calls=[];
+    const {window,document}=parseHTML(html), data={enabled:false,pairing:"",liveSharing:false,profilePath:"/profiles/work",profileName:"Work"}, calls=[];
     Object.defineProperty(window.HTMLSelectElement.prototype,"value",{configurable:true,
         get(){return this.querySelector("option[selected]")?.value ?? this.querySelector("option")?.value;},
         set(value){this.querySelectorAll("option").forEach(option=>option.removeAttribute("selected")); [...this.querySelectorAll("option")].find(option=>option.value===value)?.setAttribute("selected","");}
@@ -845,6 +916,7 @@ test("a browser can pair and be saved when no workspace exists", async () => {
         runtime:{getURL:part=>`moz-extension://fixture/${part}`,async sendMessage(request){
             calls.push(request);
             if(request.action==="status") return {libraryVersion:1,workspace:null,destination,live:false,profiles:[],workspaces:[]};
+            if(request.action==="capture-candidates") return {candidates:[captureCandidate]};
             if(request.action==="save-browser") {destination=request.options.name; return {saved:true,destination};}
             return {};
         }}
@@ -857,9 +929,10 @@ test("a browser can pair and be saved when no workspace exists", async () => {
     assert.match(document.querySelector("#workspace").textContent,/No saved destination/);
     assert.equal(document.querySelector("#update").disabled,true);
     document.querySelector("#save-browser").click(); await tick(); await tick();
+    document.querySelector("#save-native-window").value="1"; document.querySelector("#save-native-window").dispatchEvent(new window.Event("change"));
     document.querySelector("#browser-name").value="Research";
     document.querySelector("#save-browser-form").dispatchEvent(new window.Event("submit",{cancelable:true})); await tick(); await tick(); await tick();
-    assert.deepEqual(JSON.parse(JSON.stringify(calls.find(call=>call.action==="save-browser").options)),{name:"Research",windowId:7,makeCurrent:true});
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.find(call=>call.action==="save-browser").options)),{name:"Research",windowId:7,makeCurrent:true,nativeWindow:{id:"native-42",pid:123,revision:"native-rev"}});
     assert.equal(document.querySelector("#workspace").textContent,"Research");
     assert.match(document.querySelector("#status").textContent,/Saved Research/);
     document.querySelector("#create-workspace").click(); await tick();
@@ -979,7 +1052,7 @@ test("a saved pairing can be corrected when Window Warp cannot be reached", asyn
     assert.match(document.querySelector('#status').textContent,/Cannot reach/);
 });
 
-async function libraryPopup(overrides = {}) {
+async function libraryPopup(overrides = {}, options = {}) {
     const html=fs.readFileSync(new URL("../browser-extension/common/popup.html",import.meta.url),"utf8");
     const source=fs.readFileSync(new URL("../browser-extension/common/popup.js",import.meta.url),"utf8");
     const {window,document}=parseHTML(html), calls=[];
@@ -987,21 +1060,31 @@ async function libraryPopup(overrides = {}) {
         get(){return this.querySelector("option[selected]")?.value ?? this.querySelector("option")?.value;},
         set(value){this.querySelectorAll("option").forEach(item=>item.removeAttribute("selected")); [...this.querySelectorAll("option")].find(item=>item.value===value)?.setAttribute("selected","");}
     });
-    const data={enabled:true,pairing:"1234:token",liveSharing:false};
+    const data=options.data || {enabled:true,pairing:"1234:token",liveSharing:false,profilePath:"/profiles/work",profileName:"Work"};
     const status={libraryVersion:1,destination:"Focus",destinationId:"focus",hasOwners:true,live:false,profiles:[],savedBrowsers:[
         {id:"research",name:"Research",tabCount:4,revision:"profile-r",itemRevision:"item-r"},
         {id:"reading",name:"Reading",tabCount:2,revision:"profile-b",itemRevision:"item-b"}
     ],workspaces:[{id:"focus",name:"Focus",windowCount:3,revision:"workspace-r",items:[{index:0,label:"First browser",revision:"a"},{index:2,label:"Second browser",revision:"b"}]},{id:"empty",name:"Home",windowCount:1,revision:"home-r",items:[]}]};
     let reads=0;
-    const api={storage:{local:{async get(){return {...data};},async set(values){Object.assign(data,values);}}},
+    const api={storage:{local:{async get(){return {...data};},async set(values){Object.assign(data,values);},async remove(keys){for(const key of Array.isArray(keys)?keys:[keys]) delete data[key];}}},
         windows:{async getCurrent(){return {id:7,incognito:false};},async getAll(){reads++;return [{id:7,incognito:false,tabs:[{active:true,url:"https://example.test/",title:"Example"}]}];}},
         runtime:{getURL:part=>`moz-extension://fixture/${part}`,onMessage:event(),async sendMessage(request){
             calls.push(request);
-            if (overrides[request.action]) return overrides[request.action](request,status);
-            if (request.action==="status") return {...status};
-            if (request.action==="open-workspace" || request.action==="open-saved-browser") return {operationId:"operation"};
-            if (request.action==="operation-status") return {done:true,opened:1,failed:0};
-            return {saved:true,updated:1,linked:true};
+            let result;
+            if (overrides[request.action]) result=await overrides[request.action](request,status);
+            else if (request.action==="status") result={...status};
+            else if (request.action==="capture-candidates") result={candidates:[captureCandidate]};
+            else if (request.action==="open-workspace" || request.action==="open-saved-browser") result={operationId:"operation"};
+            else if (request.action==="operation-status") result={done:true,opened:1,failed:0};
+            else result={saved:true,updated:1,linked:true};
+            if (["open-workspace","open-saved-browser"].includes(request.action) && result?.operationId && !result.persistenceWarning) {
+                data[`warpPendingOperation:${result.operationId}`]={operationId:result.operationId,action:request.action,name:request.options.operationLabel || "item",startedAt:Date.now()};
+            }
+            if (request.action==="operation-status" && result?.done && !result.persistenceWarning) {
+                const key=`warpPendingOperation:${request.options.operationId}`;
+                if(data[key]) data[key]={...data[key],result};
+            }
+            return result;
         }}
     };
     const timers=new Map(); let nextTimer=0;
@@ -1333,9 +1416,147 @@ test("saving current tabs can create a browser-only workspace and opt into linki
     document.querySelector("#save-kind").dispatchEvent(new window.Event("change"));
     assert.match(document.querySelector("#save-kind-hint").textContent,/this browser window/);
     document.querySelector("#browser-name").value="Writing"; document.querySelector("#save-link").checked=true;
+    document.querySelector("#save-native-window").value="1"; document.querySelector("#save-native-window").dispatchEvent(new window.Event("change"));
     document.querySelector("#save-browser-form").dispatchEvent(new window.Event("submit",{cancelable:true})); await tick(); await tick();
-    assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.action==="save-workspace").options)),{name:"Writing",windowId:7,makeCurrent:true});
+    assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.action==="save-workspace").options)),{name:"Writing",windowId:7,makeCurrent:true,nativeWindow:{id:"native-42",pid:123,revision:"native-rev"}});
     assert.equal(document.querySelector("#workspaces-panel").hidden,false);
+});
+
+for (const firefox of [false, true]) {
+    test(`${firefox ? "Firefox" : "Chromium"} requires selecting a sole desktop window and shows its screen position`, async () => {
+        const e=await libraryPopup(), {document,window}=e;
+        e.api.runtime.getURL=part=>`${firefox ? "moz" : "chrome"}-extension://fixture/${part}`;
+        if (!firefox) { e.data.profilePath=""; e.api.runtime.onMessage.listeners[0]({event:"warp-live-updated"}); await tick(); await tick(); }
+        document.querySelector("#save-browser").click(); for(let i=0;i<4;i++) await tick();
+        assert.equal(document.querySelector("#save-native-window").hidden,false);
+        assert.equal(document.querySelector("#save-native-window").value,"");
+        assert.equal(document.querySelector("#confirm-save-browser").disabled,true);
+        assert.match(document.querySelector("#save-native-window").textContent,/Main display.*900 × 700 at 120, 30/);
+        document.querySelector("#save-native-window").value="1"; document.querySelector("#save-native-window").dispatchEvent(new window.Event("change"));
+        assert.match(document.querySelector("#save-native-details").textContent,/Application: firefox/);
+        assert.match(document.querySelector("#save-native-details").textContent,/Executable: \/usr\/bin\/firefox/);
+        assert.match(document.querySelector("#save-native-details").textContent,/Main display.*900 × 700 at 120, 30/);
+        assert.doesNotMatch(document.querySelector("#save-native-window").textContent + document.querySelector("#save-native-details").textContent,/PRIVATE WINDOW TITLE/);
+        assert.match(document.querySelector("#save-profile-hint").textContent,firefox ? /Restore profile: Work/ : /Browser default \(profile not selected\)/);
+        const request=e.calls.find(call=>call.action==="capture-candidates");
+        assert.deepEqual(JSON.parse(JSON.stringify(request.options)),{windowId:7});
+        assert.doesNotMatch(JSON.stringify(request),/https?:\/\//);
+        assert.equal(document.querySelector("#confirm-save-browser").disabled,false);
+    });
+}
+
+test("Firefox requires an explicitly selected profile and explains how to choose it", async () => {
+    const data={enabled:true,pairing:"1234:token",liveSharing:false,profilePath:""};
+    const e=await libraryPopup({}, {data}), {document,window}=e;
+    document.querySelector("#save-browser").click(); for(let i=0;i<4;i++) await tick();
+    document.querySelector("#save-native-window").value="1"; document.querySelector("#save-native-window").dispatchEvent(new window.Event("change"));
+    assert.equal(document.querySelector("#confirm-save-browser").disabled,true);
+    assert.match(document.querySelector("#save-profile-hint").textContent,/Choose this Firefox profile in Settings/);
+    document.querySelector("#save-browser-form").dispatchEvent(new window.Event("submit",{cancelable:true})); await tick();
+    assert.equal(e.calls.some(call=>call.action==="save-browser"),false);
+    document.querySelector("#settings-toggle").click();
+    assert.match(document.querySelector("#profile-hint").textContent,/Choose the Firefox profile/);
+    assert.doesNotMatch(document.querySelector("#profile").textContent,/detect automatically/i);
+});
+
+test("the save form shows the configured restore profile without claiming it was detected", async () => {
+    const e=await libraryPopup({status:(_request,status)=>({...status,profiles:[{path:"/profiles/work",name:"Work profile"}]})}), {document}=e;
+    e.data.profilePath="/profiles/work"; e.data.profileName="Work profile";
+    e.api.runtime.onMessage.listeners[0]({event:"warp-live-updated"}); await tick(); await tick();
+    document.querySelector("#save-browser").click(); for(let i=0;i<4;i++) await tick();
+    assert.match(document.querySelector("#save-profile-hint").textContent,/Restore profile: Work profile/);
+    assert.doesNotMatch(document.querySelector("#save-profile-hint").textContent,/detected/i);
+});
+
+test("multiple desktop windows require a visible choice and submit only the selected identity", async () => {
+    const other={id:"native-77",pid:987,revision:"revision-2",title:"News",appId:"chromium",path:"/opt/chromium",rect:{x:-500,y:10,width:500,height:400},monitor:2,monitorName:"Side display"};
+    const e=await libraryPopup({"capture-candidates":()=>({candidates:[captureCandidate,other]})}), {document,window}=e;
+    document.querySelector("#save-browser").click(); for(let i=0;i<4;i++) await tick();
+    assert.equal(document.querySelector("#save-native-window").value,"");
+    assert.equal(document.querySelector("#confirm-save-browser").disabled,true);
+    document.querySelector("#save-browser-form").dispatchEvent(new window.Event("submit",{cancelable:true})); await tick();
+    assert.equal(e.calls.some(call=>call.action==="save-browser"),false);
+    assert.match(document.querySelector("#save-feedback").textContent,/Choose a desktop browser window/);
+    const select=document.querySelector("#save-native-window"); select.value="2"; select.dispatchEvent(new window.Event("change"));
+    assert.match(document.querySelector("#save-native-details").textContent,/chromium[\s\S]*\/opt\/chromium/);
+    assert.doesNotMatch(document.querySelector("#save-native-window").textContent + document.querySelector("#save-native-details").textContent,/PRIVATE WINDOW TITLE|News/);
+    assert.match(document.querySelector("#save-native-details").textContent,/Side display.*500 × 400 at -500, 10/);
+    assert.equal(document.querySelector("#confirm-save-browser").disabled,false);
+    document.querySelector("#save-browser-form").dispatchEvent(new window.Event("submit",{cancelable:true})); for(let i=0;i<4;i++) await tick();
+    assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.action==="save-browser").options.nativeWindow)),{id:"native-77",pid:987,revision:"revision-2"});
+});
+
+test("missing or unavailable desktop windows cannot be saved and can be refreshed", async () => {
+    let attempts=0;
+    const e=await libraryPopup({"capture-candidates":()=>++attempts === 1 ? {candidates:[]} : attempts === 2 ? {error:"Desktop is unavailable."} : {candidates:[captureCandidate]}}), {document,window}=e;
+    document.querySelector("#save-browser").click(); for(let i=0;i<4;i++) await tick();
+    assert.match(document.querySelector("#save-native-feedback").textContent,/No matching.*refresh/i);
+    assert.equal(document.querySelector("#confirm-save-browser").disabled,true);
+    document.querySelector("#save-browser-form").dispatchEvent(new window.Event("submit",{cancelable:true})); await tick();
+    assert.equal(e.calls.some(call=>call.action==="save-browser"),false);
+    document.querySelector("#refresh-native-windows").click(); await tick(); await tick();
+    assert.match(document.querySelector("#save-native-feedback").textContent,/unavailable.*refresh/i);
+    assert.equal(document.querySelector("#confirm-save-browser").disabled,true);
+    document.querySelector("#refresh-native-windows").click(); await tick(); await tick();
+    assert.equal(document.querySelector("#confirm-save-browser").disabled,true);
+    document.querySelector("#save-native-window").value="1"; document.querySelector("#save-native-window").dispatchEvent(new window.Event("change"));
+    assert.equal(document.querySelector("#confirm-save-browser").disabled,false);
+});
+
+test("changing the source window ignores older candidate responses", async () => {
+    let finish;
+    const other={id:"new-native",pid:9,revision:"new-rev",title:"Second window",appId:"Firefox",path:"/opt/firefox"};
+    const e=await libraryPopup({"capture-candidates":request=>request.options.windowId === 7 ? new Promise(resolve=>{finish=resolve;}) : {candidates:[other]}}), {document,window}=e;
+    e.api.windows.getAll=async()=>[
+        {id:7,incognito:false,tabs:[{active:true,url:"https://one.test/",title:"One"}]},
+        {id:9,incognito:false,tabs:[{active:true,url:"https://two.test/",title:"Two"}]}
+    ];
+    document.querySelector("#save-browser").click(); for(let i=0;i<4;i++) await tick();
+    assert.equal(document.querySelector("#confirm-save-browser").disabled,true);
+    const select=document.querySelector("#save-window"); select.value="9"; select.dispatchEvent(new window.Event("change")); await tick(); await tick();
+    finish({candidates:[captureCandidate]}); await tick(); await tick();
+    assert.equal(document.querySelector("#save-native-window").value,"");
+    document.querySelector("#save-native-window").value="1"; document.querySelector("#save-native-window").dispatchEvent(new window.Event("change"));
+    assert.match(document.querySelector("#save-native-details").textContent,/\/opt\/firefox/);
+    assert.doesNotMatch(document.querySelector("#save-native-window").textContent,/Second window|PRIVATE WINDOW TITLE/);
+    document.querySelector("#save-browser-form").dispatchEvent(new window.Event("submit",{cancelable:true})); for(let i=0;i<4;i++) await tick();
+    const saved=e.calls.find(call=>call.action==="save-browser").options;
+    assert.equal(saved.windowId,9);
+    assert.deepEqual(JSON.parse(JSON.stringify(saved.nativeWindow)),{id:"new-native",pid:9,revision:"new-rev"});
+});
+
+test("canceling while candidates load ignores the delayed result when reopened", async () => {
+    let finish, attempts=0;
+    const latest={id:"latest",pid:10,revision:"rev-latest",title:"Latest",appId:"Firefox",path:"/latest/firefox"};
+    const e=await libraryPopup({"capture-candidates":()=>++attempts === 1 ? new Promise(resolve=>{finish=resolve;}) : {candidates:[latest]}}), {document,window}=e;
+    document.querySelector("#save-browser").click(); for(let i=0;i<4;i++) await tick();
+    document.querySelector("#cancel-save-browser").click();
+    assert.equal(document.querySelector("#library").hidden,false);
+    document.querySelector("#save-browser").click(); for(let i=0;i<4;i++) await tick();
+    finish({candidates:[captureCandidate]}); await tick(); await tick();
+    assert.equal(document.querySelector("#save-native-window").value,"");
+    document.querySelector("#save-native-window").value="1"; document.querySelector("#save-native-window").dispatchEvent(new window.Event("change"));
+    assert.match(document.querySelector("#save-native-details").textContent,/\/latest\/firefox/);
+    assert.doesNotMatch(document.querySelector("#save-native-details").textContent,/Latest|PRIVATE WINDOW TITLE/);
+});
+
+test("pending saves cannot be submitted or canceled twice", async () => {
+    let finish;
+    const e=await libraryPopup({"save-browser":()=>new Promise(resolve=>{finish=resolve;})}), {document,window}=e;
+    document.querySelector("#save-browser").click(); for(let i=0;i<4;i++) await tick();
+    document.querySelector("#save-native-window").value="1"; document.querySelector("#save-native-window").dispatchEvent(new window.Event("change"));
+    const form=document.querySelector("#save-browser-form");
+    form.dispatchEvent(new window.Event("submit",{cancelable:true}));
+    form.dispatchEvent(new window.Event("submit",{cancelable:true}));
+    document.querySelector("#cancel-save-browser").click(); await tick();
+    assert.equal(e.calls.filter(call=>call.action==="save-browser").length,1);
+    assert.equal(form.hidden,false);
+    assert.equal(document.querySelector("#cancel-save-browser").disabled,true);
+    finish({error:"The desktop window changed. Refresh and try again."}); await tick(); await tick();
+    assert.match(document.querySelector("#save-feedback").textContent,/changed.*Refresh/);
+    assert.equal(document.querySelector("#cancel-save-browser").disabled,false);
+    document.querySelector("#cancel-save-browser").click();
+    assert.equal(document.querySelector("#library").hidden,false);
 });
 
 test("saved browsers and workspaces open their matching editor in Window Warp", async () => {
@@ -1441,10 +1662,142 @@ test("opening a workspace waits for the background operation without sending tab
     document.querySelector("#workspaces-tab").click();
     document.querySelector("#workspace-list .row-actions button").click();
     for(let i=0;i<5;i++) await tick();
-    assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.action==="open-workspace").options)),{workspaceId:"focus"});
+    assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.action==="open-workspace").options)),{workspaceId:"focus",operationLabel:"Focus"});
     assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.action==="operation-status").options)),{operationId:"operation"});
     assert.match(document.querySelector("#status").textContent,/Opened Focus/);
     assert.equal(e.reads,0);
+});
+
+test("an opening operation resumes when the popup is reopened", async () => {
+    const data={enabled:true,pairing:"1234:token",profilePath:"/profiles/work"};
+    const first=await libraryPopup({"operation-status":()=>new Promise(()=>{})},{data});
+    first.document.querySelector("#workspaces-tab").click();
+    first.document.querySelector("#workspace-list .row-actions button").click();
+    for(let i=0;i<5;i++) await tick();
+    assert.equal(data["warpPendingOperation:operation"].name,"Focus");
+    const reopened=await libraryPopup({"operation-status":()=>({done:true,opened:1,failed:1})},{data});
+    for(let i=0;i<5;i++) await tick();
+    assert.match(reopened.document.querySelector("#status").textContent,/Opened Focus.*1 window could not open/);
+    assert.equal(reopened.document.querySelector("#status-toast").classList.contains("error"),true);
+    assert.ok(data["warpPendingOperation:operation"]);
+    reopened.document.querySelector("#dismiss-status").click(); await tick();
+    assert.equal(data["warpPendingOperation:operation"],undefined);
+});
+
+test("a completed opening failure survives popup closure and is not polled again", async () => {
+    const key="warpPendingOperation:finished", data={enabled:true,pairing:"1234:token",profilePath:"/profiles/work",
+        [key]:{operationId:"finished",action:"open-workspace",name:"Focus",result:{done:true,error:"A window could not be started."}}};
+    const e=await libraryPopup({}, {data}); for(let i=0;i<4;i++) await tick();
+    assert.match(e.document.querySelector("#status").textContent,/Could not open Focus.*window could not be started/);
+    assert.equal(e.calls.some(call=>call.action==="operation-status"),false);
+    assert.ok(data[key]);
+    e.document.querySelector("#dismiss-status").click(); await tick();
+    assert.equal(data[key],undefined);
+});
+
+test("completed opening notices wait their turn without losing their stored result", async () => {
+    const keyA="warpPendingOperation:a", keyB="warpPendingOperation:b", data={enabled:true,pairing:"1234:token",profilePath:"/profiles/work",
+        [keyA]:{operationId:"a",action:"open-workspace",name:"Focus",result:{done:true,opened:1,failed:0}},
+        [keyB]:{operationId:"b",action:"open-workspace",name:"Home",result:{done:true,opened:2,failed:0}}};
+    const e=await libraryPopup({}, {data}); for(let i=0;i<4;i++) await tick();
+    assert.match(e.document.querySelector("#status").textContent,/Opened Focus/);
+    assert.ok(data[keyA],"the displayed result remains recoverable until acknowledged");
+    assert.ok(data[keyB],"the result remains stored while its notice waits");
+    assert.match(e.document.querySelector("#dismiss-status").getAttribute("aria-label"),/1 more waiting/);
+    e.document.querySelector("#dismiss-status").click(); await tick();
+    assert.match(e.document.querySelector("#status").textContent,/Opened Home/);
+    assert.equal(data[keyA],undefined);
+    assert.ok(data[keyB]);
+    e.document.querySelector("#dismiss-status").click(); await tick();
+    assert.equal(data[keyB],undefined);
+});
+
+test("identical failures from distinct openings each remain available", async () => {
+    const keyA="warpPendingOperation:a", keyB="warpPendingOperation:b", data={enabled:true,pairing:"1234:token",profilePath:"/profiles/work",
+        [keyA]:{operationId:"a",action:"open-workspace",name:"Focus",result:{done:true,error:"A window could not open."}},
+        [keyB]:{operationId:"b",action:"open-workspace",name:"Focus",result:{done:true,error:"A window could not open."}}};
+    const e=await libraryPopup({}, {data}); for(let i=0;i<4;i++) await tick();
+    assert.ok(data[keyA]); assert.ok(data[keyB]);
+    assert.match(e.document.querySelector("#dismiss-status").getAttribute("aria-label"),/1 more waiting/);
+    e.document.querySelector("#dismiss-status").click(); await tick();
+    assert.ok(data[keyA] || data[keyB]);
+    assert.match(e.document.querySelector("#status").textContent,/A window could not open/);
+    e.document.querySelector("#dismiss-status").click(); await tick();
+    assert.equal(data[keyA],undefined); assert.equal(data[keyB],undefined);
+});
+
+test("overlapping opening results keep separate records and feedback", async () => {
+    const pending={}, data={enabled:true,pairing:"1234:token",profilePath:"/profiles/work"};
+    const e=await libraryPopup({
+        "open-workspace":request=>({operationId:request.options.workspaceId}),
+        "operation-status":request=>new Promise(resolve=>{pending[request.options.operationId]=resolve;})
+    },{data}), {document}=e;
+    document.querySelector("#workspaces-tab").click();
+    document.querySelector('#workspace-list [data-item-id="focus"] [data-action="open"]').click();
+    document.querySelector('#workspace-list [data-item-id="empty"] [data-action="open"]').click();
+    for(let i=0;i<5;i++) await tick();
+    assert.ok(data["warpPendingOperation:focus"]);
+    assert.ok(data["warpPendingOperation:empty"]);
+    pending.empty({done:true,opened:1,failed:0}); for(let i=0;i<4;i++) await tick();
+    pending.focus({done:true,opened:1,failed:0}); for(let i=0;i<4;i++) await tick();
+    assert.match(document.querySelector("#status").textContent,/Opened Home/);
+    assert.ok(data["warpPendingOperation:focus"]?.result?.done);
+    document.querySelector("#dismiss-status").click(); await tick();
+    assert.match(document.querySelector("#status").textContent,/Opened Focus/);
+    assert.equal(data["warpPendingOperation:empty"],undefined);
+    assert.ok(data["warpPendingOperation:focus"]);
+    document.querySelector("#dismiss-status").click(); await tick();
+    assert.equal(data["warpPendingOperation:focus"],undefined);
+});
+
+test("starting another opening does not replace an unacknowledged completion", async () => {
+    let finish;
+    const key="warpPendingOperation:previous", data={enabled:true,pairing:"1234:token",profilePath:"/profiles/work",
+        [key]:{operationId:"previous",action:"open-workspace",name:"Earlier",result:{done:true,opened:1,failed:0}}};
+    const e=await libraryPopup({"open-workspace":()=>({operationId:"next"}),"operation-status":()=>new Promise(resolve=>{finish=resolve;})},{data}), {document}=e;
+    document.querySelector("#workspaces-tab").click(); document.querySelector("#workspace-list .row-actions button").click();
+    for(let i=0;i<4;i++) await tick();
+    assert.match(document.querySelector("#status").textContent,/Opened Earlier/);
+    finish({done:true,opened:1,failed:0}); for(let i=0;i<4;i++) await tick();
+    assert.match(document.querySelector("#status").textContent,/Opened Earlier/);
+    assert.match(document.querySelector("#dismiss-status").getAttribute("aria-label"),/1 more waiting/);
+    document.querySelector("#dismiss-status").click(); await tick();
+    assert.match(document.querySelector("#status").textContent,/Opened Focus/);
+    assert.equal(data[key],undefined);
+});
+
+test("a success result is acknowledged after its visible timeout", async () => {
+    const key="warpPendingOperation:timed", data={enabled:true,pairing:"1234:token",profilePath:"/profiles/work",
+        [key]:{operationId:"timed",action:"open-workspace",name:"Focus",result:{done:true,opened:1,failed:0}}};
+    const e=await libraryPopup({}, {data}); for(let i=0;i<4;i++) await tick();
+    assert.ok(data[key]);
+    const timer=[...e.timers.values()].at(-1); assert.equal(typeof timer,"function");
+    timer(); await tick();
+    assert.equal(data[key],undefined);
+});
+
+test("a temporary status failure keeps the pending operation for retry", async () => {
+    const key="warpPendingOperation:retry", data={enabled:true,pairing:"1234:token",profilePath:"/profiles/work",
+        [key]:{operationId:"retry",action:"open-workspace",name:"Focus"}};
+    const first=await libraryPopup({"operation-status":()=>({error:"Cannot reach Window Warp."})},{data}); for(let i=0;i<4;i++) await tick();
+    assert.match(first.document.querySelector("#status").textContent,/Couldn't check Focus.*Reopen/);
+    assert.ok(data[key]);
+    const second=await libraryPopup({"operation-status":()=>({done:true,opened:1,failed:0})},{data}); for(let i=0;i<4;i++) await tick();
+    assert.match(second.document.querySelector("#status").textContent,/Opened Focus/);
+    assert.ok(data[key]);
+    second.document.querySelector("#dismiss-status").click(); await tick();
+    assert.equal(data[key],undefined);
+});
+
+test("an expired opening result reports uncertainty and is acknowledged only when shown", async () => {
+    const key="warpPendingOperation:expired", data={enabled:true,pairing:"1234:token",profilePath:"/profiles/work",
+        [key]:{operationId:"expired",action:"open-workspace",name:"Focus"}};
+    const e=await libraryPopup({"operation-status":()=>({error:"That browser operation is no longer available."})},{data});
+    for(let i=0;i<4;i++) await tick();
+    assert.match(e.document.querySelector("#status").textContent,/no longer has the result.*Check whether this item opened/);
+    assert.ok(data[key]);
+    e.document.querySelector("#dismiss-status").click(); await tick();
+    assert.equal(data[key],undefined);
 });
 
 test("an ambiguous workspace choice cannot overwrite tabs until a window is selected", async () => {

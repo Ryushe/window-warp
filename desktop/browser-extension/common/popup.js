@@ -9,6 +9,8 @@ let chooserMode = "elsewhere", pendingChoice = null, pendingRemember = false, pe
 const queries = {saved:"", workspaces:""};
 let chooserTrigger = null;
 let chooserSource = Promise.resolve(undefined);
+let captureSequence = 0, captureWindowId = null, captureCandidates = [], captureLoading = false, saveBusy = false;
+const isFirefox = () => typeof api.runtime.getURL === "function" && api.runtime.getURL("").startsWith("moz-extension:");
 
 function feedback(element, value, {error = false, quiet = false} = {}) {
     element.textContent = value || "";
@@ -16,6 +18,7 @@ function feedback(element, value, {error = false, quiet = false} = {}) {
     element.classList.toggle("quiet", quiet);
 }
 let statusTimer = null, statusGeneration = 0, statusHovered = false, statusSource = null, currentNotice = null, deferredState = null, deferredActions = [];
+const operationPrefix = "warpPendingOperation:", activeOperations = new Set();
 function clearStatusTimer() {
     if (statusTimer !== null && typeof clearTimeout === "function") clearTimeout(statusTimer);
     statusTimer = null;
@@ -27,20 +30,24 @@ function updateDismissLabel() {
     button.setAttribute("aria-label", count ? `Dismiss message. ${count} more waiting.` : "Dismiss message");
 }
 function queueAction(notice) {
+    if (notice.options.key) deferredActions = deferredActions.filter(item => item.options.key !== notice.options.key);
     if (notice.options.error) {
-        if (!deferredActions.some(item => item.options.error && item.value === notice.value)) deferredActions.push(notice);
+        if (!deferredActions.some(item => item.options.error && item.value === notice.value && item.options.key === notice.options.key)) deferredActions.push(notice);
     } else {
-        if (notice.options.key) deferredActions = deferredActions.filter(item => item.options.key !== notice.options.key);
         deferredActions.push(notice);
     }
     updateDismissLabel();
 }
-function setStatus(value, {error = false, quiet = false, persistent = false, source = "action", key = null} = {}) {
+function setStatus(value, {error = false, quiet = false, persistent = false, source = "action", key = null, onDismiss = null, completion = false} = {}) {
     const toast = $("#status-toast"), visible = !toast.hidden && !toast.classList.contains("quiet");
-    const notice = {value, options:{error, quiet, persistent, source, key}};
+    const notice = {value, options:{error, quiet, persistent, source, key, onDismiss, completion}};
     if (source === "action" && key) deferredActions = deferredActions.filter(item => item.options.key !== key);
     // Errors take priority, but retain displaced action results and the latest
     // background state. A newer error appears immediately; older ones remain.
+    if (source === "action" && visible && currentNotice?.options.completion && currentNotice.options.key !== key) {
+        if (error) queueAction(currentNotice);
+        else { queueAction(notice); return; }
+    }
     if (source === "state" && visible && statusSource === "action") {
         if (!error || toast.classList.contains("error")) { deferredState = notice; updateDismissLabel(); return; }
         queueAction(currentNotice);
@@ -52,7 +59,7 @@ function setStatus(value, {error = false, quiet = false, persistent = false, sou
     } else if (source === "action" && visible && toast.classList.contains("error")) {
         if (!(key && currentNotice.options.key === key)) {
             if (!error) { queueAction(notice); return; }
-            if (currentNotice.value === value) return;
+            if (currentNotice.value === value && currentNotice.options.key === key) return;
             if (statusSource === "state") deferredState = currentNotice;
             else queueAction(currentNotice);
         }
@@ -77,6 +84,7 @@ function setStatus(value, {error = false, quiet = false, persistent = false, sou
         if (generation !== statusGeneration) return;
         if (statusHovered || toast.contains(document.activeElement)) { statusTimer = setTimeout(dismissLater, 5000); return; }
         statusTimer = null; toast.hidden = true; statusHovered = false;
+        currentNotice?.options.onDismiss?.();
         showDeferredStatus();
     };
     statusTimer = setTimeout(dismissLater, 5000);
@@ -92,9 +100,11 @@ function showDeferredStatus() {
 }
 $("#dismiss-status").addEventListener("click", () => {
     const restoreFocus = document.activeElement === $("#dismiss-status");
+    const dismissed = currentNotice;
     clearStatusTimer(); statusGeneration++; statusHovered = false; statusSource = null; currentNotice = null;
     $("#status-toast").hidden = true;
     feedback($("#status"), "");
+    dismissed?.options.onDismiss?.();
     if (restoreFocus) $("#settings-toggle").focus();
     showDeferredStatus();
 });
@@ -289,7 +299,7 @@ async function showStatus() {
     const result = await message("status", {windowId:await currentWindowId()});
     if (sequence !== statusSequence) return true;
     if (result?.error) { currentStatus = {}; setStatus(result.error, {error:true, source:"state"}); $("#update").disabled = true; return false; }
-    const settings = await api.storage.local.get(["liveSharing", "liveError", "profilePath", "openHereGuard"]);
+    const settings = await api.storage.local.get(["liveSharing", "liveError", "profilePath", "profileName", "openHereGuard"]);
     const guardState = settings.openHereGuard ? await message("open-guard-state") : null;
     if (sequence !== statusSequence) return true;
     guardPending = !!settings.openHereGuard;
@@ -299,9 +309,10 @@ async function showStatus() {
     workspaces = result.workspaces || []; savedBrowsers = result.savedBrowsers || [];
     $("#live").checked = !!result.live && !!settings.liveSharing;
     $("#live-label").textContent = `Live updates: ${$("#live").checked ? "On" : "Off"}`;
-    const chosen = settings.profilePath || "", profile = $("#profile"); profile.replaceChildren(); profile.append(option("", "Detect automatically"));
+    const chosen = settings.profilePath || "", profile = $("#profile"); profile.replaceChildren(); profile.append(option("", isFirefox() ? "Choose a Firefox profile" : "Browser default (profile not selected)"));
     for (const item of result.profiles || []) profile.append(option(item.path, item.name));
-    profile.value = [...profile.options].some(item => item.value === chosen) ? chosen : "";
+    if (chosen && ![...profile.options].some(item => item.value === chosen)) profile.append(option(chosen, settings.profileName || chosen));
+    profile.value = chosen;
     if (!Number.isInteger(result.libraryVersion) || result.libraryVersion < 1) {
         compatible = false; showView("none"); $("#upgrade-required").hidden = false; $("#update").disabled = true;
         setStatus("Update Window Warp to use the new saved tabs and workspace controls.", {error:true, source:"state"});
@@ -316,9 +327,15 @@ async function showStatus() {
     const known = result.destination || "No current sync destination";
     destination.append(option("current", known), option("change", "Choose current sync destination…"));
     $("#update").disabled = syncBusy || !(result.destination || result.hasOwners || savedBrowsers.length || workspaces.some(item => item.items?.length));
-    const firefox = typeof api.runtime.getURL === "function" && api.runtime.getURL("").startsWith("moz-extension:");
-    $("#save-profile-hint").hidden = !!chosen;
-    $("#save-profile-hint").textContent = firefox ? "Choose this Firefox profile in Settings before saving." : "Uses the default browser profile. Choose another in Settings if needed.";
+    const selectedProfile = (result.profiles || []).find(item => item.path === chosen);
+    $("#save-profile-hint").textContent = chosen
+        ? `Restore profile: ${selectedProfile?.name || settings.profileName || chosen}. Change in Settings.`
+        : isFirefox() ? "Restore profile: Not selected. Choose this Firefox profile in Settings before saving."
+        : "Restore profile: Browser default (profile not selected). Change in Settings.";
+    $("#profile-hint").textContent = isFirefox()
+        ? "Choose the Firefox profile used by this window. Window Warp checks it before saving."
+        : "Choose a profile to use when restoring tabs.";
+    updateCaptureControls();
     if (!listRendered || previousItems !== JSON.stringify(activeTab === "saved" ? savedBrowsers : workspaces)) renderList();
     const problems = [];
     if (settings.openHereGuard) problems.push(guardSessionChanged
@@ -339,6 +356,7 @@ async function init() {
     if (settings.enabled && settings.pairing) {
         if (!await showStatus()) { $("#pairing-section").hidden = false; $("#connected").hidden = true; }
     } else setStatus("Connect to get started.", {quiet:true});
+    await resumePendingOperations();
 }
 async function changeLive(live) {
     const report = (value, options = {}) => setStatus(value, {...options, key:"live-updates"});
@@ -372,26 +390,86 @@ async function connect(live = false) {
     } finally { switchesBusy(false); }
 }
 async function openDestination(action, options, name, trigger) {
-    const report = (value, details = {}) => setStatus(value, {...details, key:`${action}:${options.workspaceId || options.savedBrowserId || name}`});
+    const progressKey = `${action}:${options.workspaceId || options.savedBrowserId || name}`;
+    const report = (value, details = {}) => setStatus(value, {...details, key:progressKey});
     const wasFocused = document.activeElement === trigger;
     trigger.disabled = true; report(`Opening ${name}…`, {persistent:true});
     try {
-        const started = await message(action, options);
+        const started = await message(action, {...options, operationLabel:name});
         if (started?.error) { report(started.error, {error:true}); return; }
         if (!started?.operationId) { report("Window Warp did not start opening this item.", {error:true}); return; }
+        deferredActions = deferredActions.filter(notice => notice.options.key !== progressKey);
+        updateDismissLabel();
+        const record = {operationId:started.operationId, action, name, startedAt:Date.now()};
+        await monitorOperation(record, started.persistenceWarning);
+    } finally { trigger.disabled = false; restoreActionFocus(trigger, wasFocused); }
+}
+function presentOperationResult(record, result) {
+    const key = operationPrefix + record.operationId;
+    const partial = result.failed ? ` ${result.failed} window${result.failed === 1 ? "" : "s"} could not open.` : "";
+    const value = result.error ? `Could not open ${record.name}: ${result.error}`
+        : `${result.failed && !result.opened ? "Could not open" : "Opened"} ${record.name}.${partial}${result.warning ? ` ${result.warning}` : ""}`;
+    const warning = result.persistenceWarning ? ` ${result.persistenceWarning}` : "";
+    const options = {
+        error:!!result.error || !!result.failed || !!result.warning || !!result.persistenceWarning,
+        key:`operation:${record.operationId}`,
+        completion:true,
+        onDismiss:() => { void api.storage.local.remove(key).catch(error => console.error("Removing the acknowledged opening result failed", error)); }
+    };
+    setStatus(value + warning, options);
+}
+async function monitorOperation(record, persistenceWarning = "") {
+    const id = record.operationId, key = operationPrefix + id;
+    if (activeOperations.has(id)) return;
+    activeOperations.add(id);
+    const report = (value, details = {}) => setStatus(value, {...details, key:`operation:${id}`});
+    try {
+        if (record.result?.done) { presentOperationResult(record, record.result); return; }
+        report(`Opening ${record.name}…${persistenceWarning ? ` ${persistenceWarning}` : ""}`, {error:!!persistenceWarning, persistent:true});
         const deadline = Date.now() + 120000;
         while (Date.now() < deadline) {
             await new Promise(resolve => setTimeout(resolve, 500));
-            const result = await message("operation-status", {operationId:started.operationId});
-            if (result?.error) { report(result.error, {error:true}); return; }
+            let result = await message("operation-status", {operationId:id});
             if (result?.done) {
+                if (result.persistenceWarning) {
+                    try {
+                        const {persistenceWarning:_, ...savedResult} = result;
+                        await api.storage.local.set({[key]:{...record, result:savedResult}});
+                        result = savedResult;
+                    } catch { /* Keep the warning visible with the result. */ }
+                }
                 await showStatus();
-                const partial = result.failed ? ` ${result.failed} window${result.failed === 1 ? "" : "s"} could not open.` : "";
-                report(`Opened ${name}.${partial}${result.warning ? ` ${result.warning}` : ""}`, {error:!!result.failed || !!result.warning}); return;
+                presentOperationResult(record, result);
+                return;
+            }
+            if (result?.error === "That browser operation is no longer available.") {
+                const missing = {done:true, error:"Window Warp no longer has the result. Check whether this item opened."};
+                try { await api.storage.local.set({[key]:{...record, result:missing}}); }
+                catch { missing.persistenceWarning = "The opening result may be lost if this popup closes."; }
+                presentOperationResult(record, missing);
+                return;
+            }
+            if (result?.error) {
+                report(`Couldn't check ${record.name}: ${result.error} Reopen this popup to try again or check Window Warp.`, {error:true});
+                return;
             }
         }
-        report("Opening is still in progress. Check Window Warp for the result.", {error:true});
-    } finally { trigger.disabled = false; restoreActionFocus(trigger, wasFocused); }
+        report(`Opening ${record.name} is still in progress. Reopen this popup to check again.`, {persistent:true});
+    } finally { activeOperations.delete(id); }
+}
+async function resumePendingOperations() {
+    try {
+        const stored = await api.storage.local.get(null);
+        for (const [key, record] of Object.entries(stored || {})) {
+            if (!key.startsWith(operationPrefix) || !record || typeof record.operationId !== "string"
+                || key !== operationPrefix + record.operationId || typeof record.name !== "string"
+                || !["open-workspace", "open-saved-browser"].includes(record.action)) continue;
+            void monitorOperation(record);
+        }
+    } catch (error) {
+        console.error("Reading pending opening results failed", error);
+        setStatus("Couldn't check earlier opening results. Reopen the popup or check Window Warp.", {error:true, key:"pending-operations"});
+    }
 }
 async function openInCurrent(item, trigger) {
     const report = (value, options = {}) => setStatus(value, {...options, key:`open-here:${item.id}`});
@@ -471,7 +549,71 @@ async function prepareSave() {
         $("#save-kind-hint").textContent = "Create a saved browser containing this window’s tabs.";
         $("#browser-name").value = typeof api.runtime.getURL === "function" && api.runtime.getURL("").startsWith("moz-extension:") ? "Firefox tabs" : "Browser tabs";
         $("#save-link").checked = !!match && !currentStatus.destination; feedback($("#save-feedback"), ""); showView("save"); $("#browser-name").focus(); $("#browser-name").select?.();
+        void refreshCaptureCandidates();
     } catch { setStatus("Could not read the open browser windows. Try again.", {error:true}); }
+}
+function selectedCaptureCandidate() {
+    const raw = $("#save-window").value;
+    const selected = $("#save-native-window").value;
+    if (!raw || !selected || captureWindowId !== Number(raw)) return null;
+    return captureCandidates[Number(selected) - 1] || null;
+}
+function captureLocation(candidate) {
+    const rect = candidate.rect;
+    const position = rect && [rect.x, rect.y, rect.width, rect.height].every(Number.isFinite)
+        ? `${rect.width} × ${rect.height} at ${rect.x}, ${rect.y}` : "Position unavailable";
+    const monitor = candidate.monitorName || (Number.isInteger(candidate.monitor) ? `Monitor ${candidate.monitor}` : "Monitor unavailable");
+    return `${monitor}; ${position}`;
+}
+function updateCaptureControls() {
+    const candidate = selectedCaptureCandidate();
+    $("#confirm-save-browser").disabled = saveBusy || captureLoading || !candidate || (isFirefox() && !$("#profile").value);
+    $("#save-native-window").disabled = saveBusy || captureLoading || !captureCandidates.length;
+    $("#refresh-native-windows").disabled = saveBusy || captureLoading || !$("#save-window").value;
+    $("#settings-toggle").disabled = saveBusy;
+    for (const selector of ["#save-window", "#save-kind", "#browser-name", "#save-link", "#cancel-save-browser"]) $(selector).disabled = saveBusy;
+    $("#save-native-details").textContent = candidate
+        ? `Application: ${candidate.appId || "Unknown application"}\nProcess: ${candidate.pid}\nExecutable: ${candidate.path || "Path not available"}\nScreen: ${captureLocation(candidate)}`
+        : "";
+}
+function clearCaptureCandidates() {
+    captureSequence++;
+    captureWindowId = null; captureCandidates = []; captureLoading = false;
+    $("#save-native-window").replaceChildren(option("", "Choose a desktop browser window"));
+    feedback($("#save-native-feedback"), "");
+    updateCaptureControls();
+}
+async function refreshCaptureCandidates() {
+    const sequence = ++captureSequence;
+    const raw = $("#save-window").value;
+    captureWindowId = null; captureCandidates = []; captureLoading = !!raw;
+    $("#save-native-window").replaceChildren(option("", raw ? "Checking desktop windows…" : "Choose a browser window first"));
+    feedback($("#save-feedback"), "");
+    feedback($("#save-native-feedback"), raw ? "Checking desktop browser windows…" : "Choose a browser window to see its desktop windows.");
+    updateCaptureControls();
+    if (!raw) return;
+    const result = await message("capture-candidates", {windowId:Number(raw)});
+    if (sequence !== captureSequence || $("#save-browser-form").hidden || $("#save-window").value !== raw) return;
+    captureLoading = false;
+    if (result?.error || !Array.isArray(result?.candidates)) {
+        $("#save-native-window").replaceChildren(option("", "Desktop windows unavailable"));
+        feedback($("#save-native-feedback"), `${result?.error || "Could not check desktop windows."} Check that Window Warp is running, then refresh.`, {error:true});
+        updateCaptureControls();
+        return;
+    }
+    captureWindowId = Number(raw);
+    captureCandidates = result.candidates.filter(item => item && typeof item.id === "string" && item.id && Number.isInteger(item.pid) && item.pid > 0 && typeof item.revision === "string" && item.revision);
+    const select = $("#save-native-window"); select.replaceChildren();
+    if (!captureCandidates.length) {
+        select.append(option("", "No desktop browser windows found"));
+        feedback($("#save-native-feedback"), "No matching desktop browser windows found. Bring or move the window into view, then refresh.", {error:true});
+    } else {
+        select.append(option("", "Choose a desktop browser window"));
+        captureCandidates.forEach((item, index) => select.append(option(String(index + 1), `${item.appId || "Unknown application"} (PID ${item.pid}); ${captureLocation(item)}`)));
+        select.value = "";
+        feedback($("#save-native-feedback"), "");
+    }
+    updateCaptureControls();
 }
 function fillTargets() {
     const select = $("#target-destination"); select.replaceChildren(); select.append(option("", "Choose a destination"));
@@ -622,21 +764,29 @@ $("#destination").addEventListener("change", event => {
     if (event.target.value === "change") { event.target.value = "current"; openChooser("link"); }
 });
 $("#save-browser").addEventListener("click", prepareSave);
-$("#cancel-save-browser").addEventListener("click", () => { showView("library"); $("#save-browser").focus(); });
+$("#cancel-save-browser").addEventListener("click", () => { if (saveBusy) return; clearCaptureCandidates(); showView("library"); $("#save-browser").focus(); });
 $("#save-kind").addEventListener("change", event => { $("#save-kind-hint").textContent = event.target.value === "workspace" ? "Create a workspace containing this browser window and its tabs." : "Create a saved browser containing this window’s tabs."; });
-$("#save-window").addEventListener("change", () => { $("#save-link").checked = false; });
+$("#save-window").addEventListener("change", () => { $("#save-link").checked = false; feedback($("#save-feedback"), ""); void refreshCaptureCandidates(); });
+$("#save-native-window").addEventListener("change", () => { feedback($("#save-feedback"), ""); updateCaptureControls(); });
+$("#refresh-native-windows").addEventListener("click", () => { if (!saveBusy) void refreshCaptureCandidates(); });
 $("#save-browser-form").addEventListener("submit", async event => {
+    if (saveBusy) { event.preventDefault(); return; }
     event.preventDefault(); const name = $("#browser-name").value.trim(), raw = $("#save-window").value;
     if (!name) { feedback($("#save-feedback"), "Give this item a name.", {error:true}); $("#browser-name").focus(); return; }
     if (!raw) { feedback($("#save-feedback"), "Choose a browser window.", {error:true}); $("#save-window").focus(); return; }
-    const action = $("#save-kind").value === "workspace" ? "save-workspace" : "save-browser", submit = $("#confirm-save-browser");
-    submit.disabled = true; feedback($("#save-feedback"), "Saving…");
+    if (isFirefox() && !$("#profile").value) { feedback($("#save-feedback"), "Choose this Firefox profile in Settings before saving.", {error:true}); $("#settings-toggle").focus(); return; }
+    const candidate = selectedCaptureCandidate();
+    if (!candidate || captureLoading) { feedback($("#save-feedback"), "Choose a desktop browser window before saving.", {error:true}); $("#save-native-window").focus(); return; }
+    const action = $("#save-kind").value === "workspace" ? "save-workspace" : "save-browser";
+    const nativeWindow = {id:candidate.id, pid:candidate.pid, revision:candidate.revision};
+    saveBusy = true; updateCaptureControls(); feedback($("#save-feedback"), "Saving…");
     try {
-        const result = await message(action, {name, windowId:Number(raw), makeCurrent:$("#save-link").checked});
-        if (result?.error) { feedback($("#save-feedback"), result.error, {error:true}); return; }
+        const result = await message(action, {name, windowId:Number(raw), makeCurrent:$("#save-link").checked, nativeWindow});
+        if (!result || result.error) { feedback($("#save-feedback"), result?.error || "Could not save. Try again.", {error:true}); return; }
+        clearCaptureCandidates();
         showView("library"); selectTab(action === "save-workspace" ? "workspaces" : "saved"); await showStatus();
         setStatus(`Saved ${name}.${result.warning ? ` ${result.warning}` : ""}`, {error:!!result.warning});
-    } finally { submit.disabled = false; }
+    } finally { saveBusy = false; updateCaptureControls(); }
 });
 $("#update").addEventListener("click", async () => {
     if (syncBusy) return;

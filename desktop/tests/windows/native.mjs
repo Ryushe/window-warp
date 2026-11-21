@@ -20,7 +20,8 @@ const workspaceSlow = process.argv.includes("--workspace-slow");
 const workspaceOnly = process.argv.includes("--workspace-only") || workspaceSlow;
 const desktopOnly = process.argv.includes("--desktop-only");
 const reuseOnly = process.argv.includes("--reuse-only");
-const chromiumOnly = process.argv.includes("--chromium-only");
+const chromiumBridgeOnly = process.argv.includes("--chromium-bridge-only");
+const chromiumOnly = process.argv.includes("--chromium-only") || chromiumBridgeOnly;
 const chooserOnly = process.argv.includes("--chooser-only");
 const uxOnly = process.argv.includes("--ux-only");
 const firefoxExtensionOnly = process.argv.includes("--firefox-extension-only");
@@ -142,7 +143,9 @@ try {
     });
     const cdp = (method, params = {}) => new Promise((resolve,reject) => {
         const id = ++sequence;
-        const timer = setTimeout(() => {pending.delete(id); reject(new Error(`CDP timeout: ${method}`));}, 60000);
+        // Explicit browser refresh can wait up to 70 seconds for an idle
+        // extension alarm, in addition to any in-flight snapshot request.
+        const timer = setTimeout(() => {pending.delete(id); reject(new Error(`CDP timeout: ${method}`));}, 120000);
         pending.set(id,{resolve,reject,timer}); socket.send(JSON.stringify({id,method,params}));
     });
     const evaluate = async expression => {
@@ -1990,7 +1993,7 @@ try {
         await testFirefox({output,marker,native,invoke,evaluate,wait,click,screenshot,until,checks,report,profileLock:firefoxProfileLock});
     }
     if (chromiumOnly) {
-        await testChromium({output,marker,invoke,until,checks,report,evaluate,click,input,wait,screenshot,cdp,native,focusFixture:()=>native('focus',{window:fixture.windows[0]})});
+        await testChromium({output,marker,invoke,until,checks,report,evaluate,click,input,wait,screenshot,cdp,native,bridgeOnly:chromiumBridgeOnly,focusFixture:()=>native('focus',{window:fixture.windows[0]})});
     }
     if (chooserOnly) {
         await click('#show-workspaces');

@@ -438,27 +438,24 @@ test("opening a workspace already on this desktop does not ask to move it", asyn
     assert.equal(e.document.querySelector('.workspace-open-choice').hidden,true);
 });
 
-test("workspace URL update chooses a desktop only when multiple sources exist", async () => {
+test("workspace URL update uses linked browsers instead of guessing a desktop", async () => {
     const p=profile("browser","Research"); p.items[0].window.appId="firefox.exe";
     p.items[0].browser={kind:"firefox",tabs:[{url:"https://saved.test/",title:"Saved"}],activeTab:1};
     const location=(id,name,title)=>({id,name,current:false,windowCount:1,browserCount:1,browserTitles:[title],ambiguous:false});
     const sources=[location("one","Desktop 1","Firefox — One"),location("three","Desktop 3","Firefox — Three")];
-    const e=await editor({profiles:[p],locationsByWorkspace:{browser:sources},savedTabUpdatesByDesktop:{three:[{index:0,browser:{kind:"firefox",tabs:[{url:"https://three.test/",title:"Three"}],activeTab:1}}]}});
+    const e=await editor({profiles:[p],locationsByWorkspace:{browser:sources},savedTabUpdates:[{index:0,browser:{kind:"firefox",tabs:[{url:"https://linked.test/",title:"Linked"}],activeTab:1}}]});
     assert.match(e.document.querySelector('.workspace-open-on').textContent,/Browsers on: Desktop 1, Desktop 3/);
     assert.ok(e.calls.filter(call=>call.command==='workspace_locations').every(call=>!call.args?.resolveBrowsers), 'viewing workspaces does not request tabs');
     await e.click('[data-action="refresh-tabs"]');
-    assert.ok(e.calls.some(call=>call.command==='workspace_locations' && call.args?.resolveBrowsers), 'the explicit update may look for restarted browsers');
-    assert.equal(e.calls.some(call=>call.command==='update_saved_workspace_tabs'),false);
-    assert.equal(e.document.querySelector('.workspace-source-menu').hidden,false);
-    await e.click('.workspace-source-menu button:nth-of-type(2)');
+    assert.ok(e.calls.filter(call=>call.command==='workspace_locations').every(call=>!call.args?.resolveBrowsers), 'update does not guess the source from desktop titles');
     const request=e.calls.find(call=>call.command==='update_saved_workspace_tabs');
-    assert.equal(request.args.desktopId,'three');
-    assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url,'https://three.test/');
-    assert.match(e.document.querySelector('.workspace-card-status').textContent,/from Desktop 3/);
+    assert.equal(request.args.desktopId,null);
+    assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url,'https://linked.test/');
+    assert.match(e.document.querySelector('.workspace-card-status').textContent,/from linked browsers/);
 
     const single=await editor({profiles:[p],locationsByWorkspace:{browser:[sources[1]]},savedTabUpdates:[{index:0,browser:p.items[0].browser}]});
     await single.click('[data-action="refresh-tabs"]');
-    assert.equal(single.calls.find(call=>call.command==='update_saved_workspace_tabs').args.desktopId,'three');
+    assert.equal(single.calls.find(call=>call.command==='update_saved_workspace_tabs').args.desktopId,null);
     assert.equal(single.document.querySelector('.workspace-source-menu').hidden,true);
 });
 
@@ -473,7 +470,7 @@ test("workspace cards show the browser's desktop instead of unrelated partial wi
     const e=await editor({profiles:[p],locationsByWorkspace:{browser:locations},savedTabUpdates:[{index:0,browser:p.items[0].browser}]});
     assert.equal(e.document.querySelector('.workspace-open-on').textContent,'Browser on: Desktop 6');
     await e.click('[data-action="refresh-tabs"]');
-    assert.equal(e.calls.find(call=>call.command==='update_saved_workspace_tabs').args.desktopId,'six');
+    assert.equal(e.calls.find(call=>call.command==='update_saved_workspace_tabs').args.desktopId,null);
     assert.equal(e.document.querySelector('.workspace-source-menu').hidden,true);
 });
 
@@ -491,7 +488,7 @@ test("waiting for an idle browser does not lock other workspaces", async () => {
     await e.click('[data-workspace-id="other"] [data-action="edit"]');
     assert.equal(e.document.querySelector('#workspace-editor').hidden,false);
     release(); await tick(); await tick();
-    assert.match(e.document.querySelector('[data-workspace-id="browser"] .workspace-card-status').textContent,/1 window updated from Desktop 6/);
+    assert.match(e.document.querySelector('[data-workspace-id="browser"] .workspace-card-status').textContent,/1 window updated from linked browsers/);
     assert.equal(e.document.querySelector('[data-workspace-id="browser"] [data-action="refresh-tabs"]').disabled,false);
 });
 
@@ -526,13 +523,13 @@ test("a pending URL update protects the same workspace from a hotkey overwrite",
     release(); await tick(); await tick();
 });
 
-test("a disappeared desktop source keeps the saved URLs", async () => {
+test("a missing browser link keeps the saved URLs and explains how to reconnect", async () => {
     const p=profile("browser","Research"); p.items[0].window.appId="firefox.exe";
     p.items[0].browser={kind:"firefox",tabs:[{url:"https://saved.test/",title:"Saved"}],activeTab:1};
     const location={id:"gone",name:"Desktop 3",current:false,windowCount:1,browserCount:1,browserTitles:["Firefox"],ambiguous:false};
     const e=await editor({profiles:[p],locationsByWorkspace:{browser:[location]},failSavedDesktop:"gone"});
     await e.click('[data-action="refresh-tabs"]');
-    assert.match(e.document.querySelector('.workspace-card-status').textContent,/no longer open/);
+    assert.match(e.document.querySelector('.workspace-card-status').textContent,/current sync destination/);
     assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url,'https://saved.test/');
 });
 
@@ -546,10 +543,19 @@ test("workspace updates explain an unresponsive extension and keep saved URLs", 
     assert.match(e.document.querySelector('.workspace-card-status').textContent,/profile/);
     assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url,'https://saved.test/');
 
-    const noSource=await editor({profiles:[p],locationFailures:{browser:"extensionDidNotRespond"}});
+    const noSource=await editor({profiles:[p],tabFailure:"extensionDidNotRespond"});
     await noSource.click('[data-action="refresh-tabs"]');
     assert.match(noSource.document.querySelector('.workspace-card-status').textContent,/extension didn't respond/);
-    assert.equal(noSource.calls.some(call=>call.command==='update_saved_workspace_tabs'),false,"do not wait for a second request after discovery already failed");
+    assert.equal(noSource.calls.filter(call=>call.command==='update_saved_workspace_tabs').length,1);
+});
+
+test("workspace updates explain when another browser has live updates", async () => {
+    const p=profile("browser","Research"); p.items[0].window.appId="firefox.exe";
+    p.items[0].browser={kind:"firefox",tabs:[{url:"https://saved.test/",title:"Saved"}],activeTab:1};
+    const e=await editor({profiles:[p],tabFailure:"otherLiveWriter"});
+    await e.click('[data-action="refresh-tabs"]');
+    assert.match(e.document.querySelector('.workspace-card-status').textContent,/Turn those updates off/);
+    assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url,'https://saved.test/');
 });
 
 test("settings opens from the left navigation and leaves shortcuts", async () => {
@@ -689,6 +695,37 @@ test("Firefox profile, tabs, active tab and capture notes survive review and sav
     await e.click("#save-workspace");
     assert.equal(e.stored().profiles[0].items[0].browser,null);
 });
+test("Firefox restore guidance describes associated windows and manual tab selection", async () => {
+    const p=profile("firefox-guidance","Research");
+    p.items[0].window.appId="firefox.exe";
+    p.items[0].browser={kind:"firefox",profilePath:"",profileName:"",tabs:[{url:"https://example.test/",title:""}],activeTab:1};
+    const e=await editor({profiles:[p]});
+    await e.click('[data-action="edit"]');
+    const hint=e.document.querySelector('.browser-restore-hint').textContent;
+    assert.match(hint,/new window unless this workspace already has an associated window/);
+    assert.match(hint,/check the selected tab/);
+    assert.doesNotMatch(hint,/URLs match/);
+});
+test("updating browser tabs removes resolved setup guidance but keeps launch warnings", async () => {
+    const p=profile("browser-warning","Research");
+    p.items[0].window.appId="firefox.exe";
+    p.items[0].browser={kind:"firefox",profilePath:"/profiles/work",profileName:"Work",tabs:[{url:"https://old.test/",title:""}],activeTab:1};
+    p.items[0].captureNote="Enable browser tab restore and choose its profile or default, then save this workspace. Choose it as the current sync destination in the extension to add its tabs. Firefox users can instead choose a saved window here. Review the launch command.";
+    const current={kind:"firefox",profilePath:"/profiles/work",profileName:"Work",tabs:[{url:"https://new.test/",title:""}],activeTab:1};
+    const e=await editor({profiles:[p],currentBrowserTabs:current});
+    await e.click('[data-action="edit"]');
+    await e.click('.use-current-browser-tabs');
+    assert.equal(e.document.querySelector('.capture-note').textContent,"Review the launch command.");
+    e.input('[data-browser="tabs"]',"https://manual.test/");
+    await e.click('#save-workspace');
+    assert.equal(e.stored().profiles[0].items[0].captureNote,"Review the launch command.");
+    const manual=await editor({profiles:[p]});
+    await manual.click('[data-action="edit"]');
+    manual.input('[data-browser="tabs"]',"https://manual-only.test/");
+    await manual.click('#save-workspace');
+    assert.equal(manual.stored().profiles[0].items[0].captureNote,"Review the launch command.");
+});
+
 test("Use current tabs updates the draft only and reports a missing match", async () => {
     const p=profile("browser-current","Research");
     Object.assign(p.items[0].window,{id:"42",pid:10});
@@ -702,7 +739,7 @@ test("Use current tabs updates the draft only and reports a missing match", asyn
     assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url,"https://new.test");
     const missing=await editor({profiles:[p]});
     await missing.click('[data-action="edit"]'); await missing.click('.use-current-browser-tabs');
-    assert.match(missing.document.querySelector('.browser-current-status').textContent,/No connected browser window matched/);
+    assert.match(missing.document.querySelector('.browser-current-status').textContent,/No unique linked browser/);
     assert.equal(missing.document.querySelector('.browser-current-status').classList.contains('error'),true);
 });
 test("current tabs do not replace a manually chosen different browser profile", async () => {
@@ -718,19 +755,19 @@ test("current tabs do not replace a manually chosen different browser profile", 
     assert.equal(e.document.querySelector('[data-browser="tabs"]').value,"https://saved.test");
     assert.equal(e.document.querySelector('.browser-current-status').classList.contains('error'),true);
 });
-test("a Chromium window captured before connecting can use current tabs later", async () => {
+test("an unlinked Chromium window cannot guess current tabs", async () => {
     const p=profile("chrome-current","Research");
     Object.assign(p.items[0].window,{id:"43",pid:11,appId:"chrome.exe"});
     const current={kind:"chromium",profilePath:"",profileName:"",tabs:[{url:"https://new.test",title:"New"}],activeTab:1};
-    const e=await editor({profiles:[p],currentBrowserTabs:current});
+    const e=await editor({profiles:[p]});
     await e.click('[data-action="edit"]');
     assert.equal(e.document.querySelector('.browser-settings').hidden,false);
     assert.equal(e.document.querySelector('.browser-summary').textContent,'Chrome profile and tabs');
     assert.equal(e.document.querySelector('.restore-browser').checked,false);
     await e.click('.use-current-browser-tabs');
-    assert.equal(e.document.querySelector('.restore-browser').checked,true);
-    await e.click('#save-workspace');
-    assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url,"https://new.test");
+    assert.equal(e.document.querySelector('.restore-browser').checked,false);
+    assert.match(e.document.querySelector('.browser-current-status').textContent,/current sync destination/);
+    assert.equal(e.stored().profiles[0].items[0].browser,undefined);
 });
 test("manually adding tabs to a previously uncaptured Chromium window enables tab restore", async () => {
     const p=profile("chrome-manual","Research");
@@ -840,7 +877,7 @@ test("a tab refresh with no matching connection keeps existing saved tabs", asyn
     p.items[0].browser={kind:"chromium",profilePath:"",profileName:"",tabs:[{url:"https://saved.test",title:""}],activeTab:1};
     const e=await editor({profiles:[p]});
     await e.click('[data-action="refresh-tabs"]');
-    assert.match(e.document.querySelector('.workspace-card-status').textContent,/couldn't identify/);
+    assert.match(e.document.querySelector('.workspace-card-status').textContent,/No unique linked browser/);
     assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url,'https://saved.test');
 });
 test("editing a saved tab list keeps the selected tab within the remaining tabs", async () => {
@@ -986,7 +1023,7 @@ test("Firefox profile selection saves its name and path without changing capture
 test("ambiguous Firefox capture can be resolved by choosing a saved browser window", async () => {
     const p = profile("browser-ambiguous", "Research");
     p.items[0].browser = {profilePath:"/profiles/work",profileName:"Work",tabs:[],activeTab:1};
-    p.items[0].captureNote = "Firefox tabs could not be matched unambiguously.";
+    p.items[0].captureNote = "Firefox tabs could not be matched unambiguously. Review the launch command.";
     const sessions = [{profilePath:"/profiles/work",profileName:"Work",tabs:[{url:"https://one.test",title:"One"}],activeTab:1},{profilePath:"/profiles/work",profileName:"Work",tabs:[{url:"https://two.test",title:"Two"}],activeTab:1}];
     const e = await editor({profiles:[p],browserSessions:sessions});
     await e.click('[data-action="edit"]');
@@ -999,7 +1036,7 @@ test("ambiguous Firefox capture can be resolved by choosing a saved browser wind
     assert.equal(e.document.querySelector('[data-browser="tabs"]').value, 'https://two.test');
     await e.click('#save-workspace');
     assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url, 'https://two.test');
-    assert.equal(e.stored().profiles[0].items[0].captureNote, '');
+    assert.equal(e.stored().profiles[0].items[0].captureNote, 'Review the launch command.');
 });
 
 test("choosing a saved Firefox window protects manually edited URLs", async () => {
@@ -1078,8 +1115,7 @@ async function editor({profiles = [], savedBrowsers = null, failBrowserDeletes =
         if (command === "workspace_open_locations") return structuredClone(openLocationsByWorkspace[args.workspaceId] || []);
         if (command === "workspace_move_to_desktop") { openLocationsByWorkspace[args.workspaceId] = (openLocationsByWorkspace[args.workspaceId] || []).filter(location=>location.id!==args.desktopId); return; }
         if (command === "workspace_go_to_desktop") return;
-        if (command === "current_browser_tabs") return structuredClone(currentBrowserTabs);
-        if (command === "current_workspace_tabs") {const updates=currentWorkspaceTabsByDesktop[args.desktopId] || currentWorkspaceTabs;return {updates:structuredClone(updates),failure:updates.length ? null : tabFailure};}
+        if (command === "current_workspace_tabs") {const updates=currentWorkspaceTabsByDesktop[args.desktopId] || (currentBrowserTabs ? [{index:0,browser:currentBrowserTabs}] : currentWorkspaceTabs);return {updates:structuredClone(updates),failure:updates.length ? null : tabFailure};}
         if (command === "update_saved_workspace_tabs") {
             if (savedTabGate) await savedTabGate;
             if (args.desktopId && args.desktopId === failSavedDesktop) throw "The browser is no longer open on that desktop. Choose a source again.";
@@ -1691,25 +1727,23 @@ test("workspace hotkey URLs opens a manual review when Firefox capture is uncert
     const e = await editor({profiles:[saved]});
     e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"update-workspace",capture:{profile:captured,suggestedId:"a"}}}));
     await tick(); await e.click("#workspace-hotkey-urls");
-    assert.match(e.document.querySelector("#workspace-tabs-status").textContent, /couldn't identify/);
+    assert.match(e.document.querySelector("#workspace-tabs-status").textContent, /No unique linked browser/);
     assert.equal(e.document.querySelector("#message").textContent, "");
     assert.equal(e.document.querySelector("#workspace-editor").hidden, false);
     assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url, "https://old.test");
 });
 
-test("workspace hotkey URLs selects a source desktop before changing the draft", async () => {
+test("workspace hotkey URLs reviews linked tabs before saving the draft", async () => {
     const saved = profile("a", "Research");
     saved.items[0].window.appId = "firefox.exe";
     saved.items[0].browser = {kind:"firefox",tabs:[{url:"https://old.test",title:"Old"}],activeTab:1};
     const location = (id, name) => ({id,name,current:false,windowCount:1,browserCount:1,browserTitles:[name],ambiguous:false});
     const updated = {kind:"firefox",tabs:[{url:"https://desktop-three.test",title:"Three"}],activeTab:1};
-    const e = await editor({profiles:[saved],locationsByWorkspace:{a:[location("one","Desktop 1"),location("three","Desktop 3")]},currentWorkspaceTabsByDesktop:{three:[{index:0,browser:updated}]}});
+    const e = await editor({profiles:[saved],locationsByWorkspace:{a:[location("one","Desktop 1"),location("three","Desktop 3")]},currentWorkspaceTabs:[{index:0,browser:updated}]});
     e.window.dispatchEvent(new e.window.CustomEvent("warp-workspace-request",{detail:{action:"update-workspace",capture:{profile:structuredClone(saved),suggestedId:"a"}}}));
     await tick(); await e.click("#workspace-hotkey-urls");
-    assert.equal(e.document.querySelector("#workspace-draft-sources").hidden,false);
-    assert.equal(e.calls.some(call=>call.command === "current_workspace_tabs"),false);
-    await e.click("#workspace-draft-sources button:nth-of-type(2)");
-    assert.equal(e.calls.find(call=>call.command === "current_workspace_tabs").args.desktopId,"three");
+    assert.equal(e.document.querySelector("#workspace-draft-sources").hidden,true);
+    assert.equal(e.calls.find(call=>call.command === "current_workspace_tabs").args.desktopId,null);
     assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url,"https://old.test");
     await e.click("#save-workspace"); await e.click("#workspace-replace-confirm");
     assert.equal(e.stored().profiles[0].items[0].browser.tabs[0].url,"https://desktop-three.test");

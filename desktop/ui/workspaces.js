@@ -2,6 +2,19 @@
 (() => {
     const select = selector => document.querySelector(selector);
     const native = window.__TAURI__;
+    const browserCaptureNotes = [
+        "Enable browser tab restore and choose its profile or default, then save this workspace. Choose it as the current sync destination in the extension to add its tabs. Firefox users can instead choose a saved window here.",
+        "Firefox tabs could not be matched unambiguously. Review the profile and enter tabs manually.",
+        "Firefox tabs could not be matched unambiguously."
+    ];
+    const clearBrowserCaptureNote = item => {
+        const text = item.captureNote || "";
+        for (const prefix of browserCaptureNotes) {
+            if (!text.startsWith(prefix)) continue;
+            const rest = text.slice(prefix.length);
+            if (!rest || rest.startsWith(" ")) { item.captureNote = rest.trimStart(); return; }
+        }
+    };
     let store = null;
     let draft = null;
     let selected = [];
@@ -580,25 +593,6 @@
         workspaceLocations = new Map((result || []).map(entry => [entry.workspaceId, entry.locations]));
         markWorkspaceLocations();
     }
-    async function browserSources(profile, waitForIdle = false) {
-        const result = await native.core.invoke("workspace_locations", {profile:clone(profile), resolveBrowsers:true, waitForIdle});
-        if (result[0]?.failure) throw new Error(tabFailureMessage(result[0].failure));
-        return (result[0]?.locations || []).filter(location => location.browserCount > 0);
-    }
-    function showSourceMenu(menu, sources, choose) {
-        closeWindowList();
-        menu.replaceChildren();
-        const label = document.createElement("p"); label.textContent = "Update URLs from"; menu.append(label);
-        for (const source of sources) {
-            const button = document.createElement("button"); button.type = "button";
-            const title = source.browserTitles?.[0];
-            button.textContent = `${source.name}${title ? ` · ${title.slice(0, 90)}` : ""}${source.ambiguous ? " · multiple windows" : ""}`;
-            button.addEventListener("click", () => { menu.hidden = true; choose(source); });
-            menu.append(button);
-        }
-        menu.hidden = false;
-        menu.querySelector("button")?.focus();
-    }
     function savedWorkspaceCard(id) {
         return [...select("#workspace-list").querySelectorAll(".workspace-card")].find(card => card.dataset.workspaceId === id);
     }
@@ -606,12 +600,12 @@
         const status = savedWorkspaceCard(id)?.querySelector(".workspace-card-status");
         if (status) setStatus(status, message, error);
     }
-    async function applySavedTabs(profile, source) {
+    async function applySavedTabs(profile) {
         savedTabStatus(profile.id, "Waiting for the browser extension…");
-        const result = await native.core.invoke("update_saved_workspace_tabs", {workspaceId:profile.id, desktopId:source?.id || null});
+        const result = await native.core.invoke("update_saved_workspace_tabs", {workspaceId:profile.id, desktopId:null});
         store = result.store;
         render();
-        const message = tabUpdateMessage(result.updated, result.unmatched, source?.name, result.failure);
+        const message = tabUpdateMessage(result.updated, result.unmatched, result.failure);
         savedTabStatus(profile.id, result.updated ? `Saved: ${message}` : message, !result.updated);
         if (result.updated) window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`${profile.name}: ${message}`}}));
     }
@@ -625,15 +619,7 @@
             catch (error) { savedTabStatus(profile.id, errorText(error), true); }
             finally { pendingSavedTabRefreshes.delete(profile.id); finish(); controls(); }
         };
-        savedTabStatus(profile.id, "Finding browser windows…");
-        run(async () => {
-            const sources = await browserSources(profile, true);
-            if (sources.length > 1) {
-                savedTabStatus(profile.id, "");
-                const current = savedWorkspaceCard(profile.id);
-                if (current) showSourceMenu(current.querySelector(".workspace-source-menu"), sources, source => run(() => applySavedTabs(profile, source)));
-            } else await applySavedTabs(profile, sources[0]);
-        });
+        run(() => applySavedTabs(profile));
     }
     function render() {
         const available = new Set(store.profiles.map(profile => profile.id));
@@ -836,6 +822,7 @@
             if (index < 0 || job.edited.has(item) || !isBrowserItem(item)) continue;
             const saved = enriched?.items.find(candidate => candidate.window.id && candidate.window.id === item.window.id && candidate.window.pid === item.window.pid)
                 || (!item.window.id ? enriched?.items[originalIndex] : null);
+            if (saved?.captureNote && !item.captureNote) item.captureNote = saved.captureNote;
             if (saved?.browser?.tabs?.length && browserSetters[index]?.(saved.browser)) continue;
             if (selected[index]) missing = true;
             browserMissingSetters[index]?.();
@@ -1042,6 +1029,12 @@
                 fragment.querySelector(".browser-advanced").hidden = false;
                 const reviewTabs = fragment.querySelector(".review-browser-tabs");
                 const browserSettings = fragment.querySelector(".browser-settings");
+                const showBrowserNote = () => {
+                    clearBrowserCaptureNote(item);
+                    note.textContent = item.captureNote || "";
+                    note.hidden = !item.captureNote;
+                    reviewTabs.hidden = !item.captureNote && !!browser.tabs.length;
+                };
                 browserSettings.addEventListener("input", () => markCapturedBrowserEdited(item));
                 browserSettings.addEventListener("change", () => markCapturedBrowserEdited(item));
                 browserSettings.addEventListener("click", event => { if (event.target.closest?.("button")) markCapturedBrowserEdited(item); });
@@ -1055,7 +1048,7 @@
                 fragment.querySelector(".browser-summary").textContent = `${browserName} profile and tabs`;
                 fragment.querySelector(".browser-restore-label").textContent = `Restore this ${browserName} profile and its tabs`;
                 fragment.querySelector(".browser-profile-label").textContent = `${browserName} profile`;
-                fragment.querySelector(".browser-restore-hint").textContent = firefox ? "Firefox reuses a window when its URLs match; otherwise it opens a new one. The selected tab is focused when possible." : "Existing browser windows are reused without changing their tabs. The selected tab is focused when possible.";
+                fragment.querySelector(".browser-restore-hint").textContent = firefox ? "Firefox opens saved tabs in a new window unless this workspace already has an associated window. Existing windows keep their current tabs; check the selected tab." : "Existing browser windows are reused without changing their tabs. Check the selected tab after opening.";
                 fragment.querySelector(".workspace-browser-hint").textContent = firefox ? "Firefox can use its saved session without an extension; it may be out of date. A connected extension can provide newer tabs." : "For current Chrome or Chromium tabs, install and connect the browser extension. Review captured tabs before saving.";
                 fragment.querySelector(".find-browser-tabs").hidden = !firefox;
                 const restoreBrowser = fragment.querySelector(".restore-browser");
@@ -1121,20 +1114,20 @@
                     }
                     item.browser = browser; restoreBrowser.checked = true; ignoredBrowserTabs.delete(index);
                     tabsInput.value = browser.tabs.map(tab => tab.url).join("\n");
-                    item.captureNote = ""; note.textContent = ""; note.hidden = true;
-                    reviewTabs.hidden = true; refreshBrowserGuide(); showTabCount(); renderComparison();
+                    showBrowserNote(); refreshBrowserGuide(); showTabCount(); renderComparison();
                     return true;
                 };
                 browserSetters[index] = applyCurrentTabs;
                 browserMissingSetters[index] = () => {
-                    note.textContent = browser.tabs.length ? "Current tabs couldn't be matched. Saved tabs were kept." : "Current tabs couldn't be matched for this window.";
+                    note.textContent = item.captureNote || (browser.tabs.length ? "Current tabs couldn't be matched. Saved tabs were kept." : "Enable browser tab restore, choose its profile or default, and save the workspace. Then choose it as the current sync destination in the extension.");
                     note.hidden = false; reviewTabs.hidden = false;
                 };
                 const useCurrentTabs = () => {
                     window.WarpErrorTimer.set(currentStatus, "Getting current tabs…");
                     perform(async () => {
-                        const current = await native.core.invoke("current_browser_tabs", {windowId:item.window.id, pid:item.window.pid});
-                        if (!applyCurrentTabs(current)) throw new Error("No connected browser window matched. Use Update browser tabs to choose a desktop, or choose a window below.");
+                        const result = await native.core.invoke("current_workspace_tabs", {profile:clone(draft), desktopId:null});
+                        const current = result.updates.find(update => update.index === index)?.browser;
+                        if (!applyCurrentTabs(current)) throw new Error(tabFailureMessage(result.failure));
                         editedBrowserUrls.delete(item);
                         window.WarpErrorTimer.set(currentStatus, "Current tabs added. Save the workspace to keep them.");
                     }, error => window.WarpErrorTimer.set(currentStatus, errorText(error), {error:true}));
@@ -1180,9 +1173,7 @@
                         item.browser = browser; restoreBrowser.checked = true; ignoredBrowserTabs.delete(index);
                         showTabCount();
                         tabsInput.value = browser.tabs.map(tab => tab.url).join("\n");
-                        item.captureNote = "";
-                        note.textContent = ""; note.hidden = true;
-                        reviewTabs.hidden = true; refreshBrowserGuide(); renderComparison();
+                        showBrowserNote(); refreshBrowserGuide(); renderComparison();
                         window.WarpErrorTimer.set(sessionStatus, "Tabs added to this draft. Review them before saving.");
                     };
                     if (editedBrowserUrls.has(item)) confirmTabUpdate(useSession);
@@ -1231,9 +1222,9 @@
                             else if (focused) { invalidFocusedTabs.delete(item); browser.activeTab = focused; }
                             else invalidFocusedTabs.add(item);
                             showTabCount();
-                            if (browser.tabs.length) { item.captureNote = ""; note.textContent = ""; note.hidden = true; }
-                            else { note.textContent = `No ${browserName} URLs are saved for this window.`; note.hidden = false; }
-                            reviewTabs.hidden = !!browser.tabs.length; refreshBrowserGuide();
+                            if (browser.tabs.length) showBrowserNote();
+                            else { note.textContent = item.captureNote || `No ${browserName} URLs are saved for this window.`; note.hidden = false; reviewTabs.hidden = false; }
+                            refreshBrowserGuide();
                         } else if (field === "activeTab") {
                             const selected = Number(input.value);
                             if (selected >= 1 && selected <= browser.tabs.length) { browser.activeTab = selected; invalidFocusedTabs.delete(item); showFocusedTab(); }
@@ -1404,11 +1395,13 @@
     });
     function tabFailureMessage(failure) {
         if (failure === "extensionDidNotRespond") return "The browser extension didn't respond. Open it in the profile for this window, then try again. Saved URLs were kept.";
-        return "The connected extension couldn't identify this window. Check that it's connected in the same browser profile. Saved URLs were kept.";
+        if (failure === "otherLiveWriter") return "Another browser has live updates for this window. Turn those updates off, then try again. Saved URLs were kept.";
+        return "No unique linked browser window was found. Choose this workspace as the current sync destination in the extension, or sync directly from the desired browser window. Saved URLs were kept.";
     }
-    function tabUpdateMessage(updated, unmatched, source, failure) {
+    function tabUpdateMessage(updated, unmatched, failure) {
         if (!updated) return tabFailureMessage(failure);
-        return `${updated} ${updated === 1 ? "window" : "windows"} updated${source ? ` from ${source}` : ""}.${unmatched ? ` ${unmatched} couldn't be matched; saved URLs were kept.` : ""}`;
+        const skipped = failure === "otherLiveWriter" ? " Turn off live updates in the other browser, then retry the remaining windows." : "";
+        return `${updated} ${updated === 1 ? "window" : "windows"} updated from linked browsers.${unmatched ? ` ${unmatched} couldn't be matched; saved URLs were kept.${skipped}` : ""}`;
     }
     function confirmTabUpdate(action) {
         pendingTabUpdate = action;
@@ -1426,30 +1419,22 @@
         if (!confirmed && draft.items.some((item, index) => eligible(item, index) && editedBrowserUrls.has(item))) { confirmTabUpdate(() => refreshDraftTabs(indices, true)); return; }
         draft.items.forEach((item, index) => { if (eligible(item, index)) markCapturedBrowserEdited(item); });
         const targetDraft = draft;
-        inlineStatus("#workspace-tabs-status", "Finding browser windows…");
-        const apply = async source => {
+        const apply = async () => {
             if (draft !== targetDraft) return;
             inlineStatus("#workspace-tabs-status", "Getting current URLs…");
-            const result = await native.core.invoke("current_workspace_tabs", {profile:clone(draft), desktopId:source?.id || null});
+            const result = await native.core.invoke("current_workspace_tabs", {profile:clone(draft), desktopId:null});
             let updated = 0;
             const matched = new Set();
             for (const update of result.updates) {
                 if (eligible(draft.items[update.index], update.index) && browserSetters[update.index]?.(update.browser)) { updated++; matched.add(update.index); editedBrowserUrls.delete(draft.items[update.index]); }
             }
             draft.items.forEach((item, index) => { if (eligible(item, index) && !matched.has(index)) browserMissingSetters[index]?.(); });
-            const message = tabUpdateMessage(updated, total - updated, source?.name, result.failure);
+            const message = tabUpdateMessage(updated, total - updated, result.failure);
             inlineStatus("#workspace-tabs-status", message, !updated);
             await refreshBridgeStatus();
         };
         const report = error => { inlineStatus("#workspace-tabs-status", String(error), true); };
-        perform(async () => {
-            const sources = await browserSources(targetDraft);
-            if (sources.length > 1) {
-                if (indices) { inlineStatus("#workspace-tabs-status", "Choose a desktop to update URLs."); return; }
-                inlineStatus("#workspace-tabs-status", "");
-                showSourceMenu(select("#workspace-draft-sources"), sources, source => perform(() => apply(source), report));
-            } else await apply(sources[0]);
-        }, report);
+        perform(apply, report);
     }
     function finishHotkeyChoice(mode, targetId = null, focus = true) {
         if (!pendingCapture) return;

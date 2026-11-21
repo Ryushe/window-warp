@@ -37,6 +37,8 @@ const MAX_CHALLENGES: usize = 128;
 const PROOF_TEXT: &[u8] = b"window-warp-bridge-proof-v1";
 const SNAPSHOT_LIFETIME: Duration = Duration::from_secs(120);
 const IDLE_EXTENSION_WAIT: Duration = Duration::from_secs(70);
+const MAX_EXTENSION_OPERATIONS: usize = 64;
+const EXTENSION_OPERATION_LIFETIME: Duration = Duration::from_secs(180);
 
 const DEFAULT_FIREFOX_ADDON_URL: &str =
     "https://addons.mozilla.org/en-US/firefox/addon/window-warp/";
@@ -190,6 +192,16 @@ struct Request {
     open_guard: bool,
     #[serde(default)]
     expected_destination_id: Option<String>,
+    #[serde(default)]
+    native_window: Option<NativeWindowSelection>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeWindowSelection {
+    id: String,
+    pid: u32,
+    revision: String,
 }
 #[derive(Clone)]
 struct Snapshot {
@@ -241,9 +253,89 @@ struct State {
     prepared: HashMap<String, PreparedExtension>,
     extension_update_error: Option<String>,
     live_destinations: HashMap<String, HashMap<i64, (String, String)>>,
-    extension_operations: HashMap<String, (String, Option<serde_json::Value>)>,
+    extension_operations: ExtensionOperations,
     focus_pending: HashMap<String, Vec<FocusCommand>>,
     focus_results: HashMap<String, bool>,
+}
+
+#[derive(Default)]
+struct ExtensionOperations {
+    entries: HashMap<String, ExtensionOperation>,
+}
+
+struct ExtensionOperation {
+    client: String,
+    result: Option<serde_json::Value>,
+    completed: Option<Instant>,
+    observed: bool,
+}
+
+impl ExtensionOperations {
+    fn start(&mut self, client: &str, id: String, now: Instant) -> Result<(), String> {
+        self.entries.retain(|_, operation| {
+            operation.completed.is_none_or(|completed| {
+                now.saturating_duration_since(completed) < EXTENSION_OPERATION_LIFETIME
+            })
+        });
+        if self
+            .entries
+            .values()
+            .any(|operation| operation.client == client && operation.result.is_none())
+        {
+            return Err("A browser or workspace is already opening. Wait for it to finish.".into());
+        }
+        if self.entries.len() >= MAX_EXTENSION_OPERATIONS {
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(_, operation)| operation.observed)
+                .min_by_key(|(_, operation)| operation.completed)
+                .map(|(id, _)| id.clone());
+            if let Some(id) = oldest {
+                self.entries.remove(&id);
+            } else {
+                return Err("Too many browser operations are active. Try again shortly.".into());
+            }
+        }
+        self.entries.insert(
+            id,
+            ExtensionOperation {
+                client: client.to_string(),
+                result: None,
+                completed: None,
+                observed: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn finish(&mut self, client: &str, id: &str, result: serde_json::Value, now: Instant) {
+        if let Some(operation) = self.entries.get_mut(id) {
+            if operation.client == client && operation.result.is_none() {
+                operation.result = Some(result);
+                operation.completed = Some(now);
+            }
+        }
+    }
+
+    fn status(&mut self, client: &str, id: &str) -> Result<serde_json::Value, String> {
+        let operation = self
+            .entries
+            .get_mut(id)
+            .filter(|operation| operation.client == client)
+            .ok_or("That browser operation is no longer available.")?;
+        if let Some(result) = &operation.result {
+            operation.observed = true;
+            Ok(result.clone())
+        } else {
+            Ok(serde_json::json!({"done":false}))
+        }
+    }
+
+    fn remove_client(&mut self, client: &str) {
+        self.entries
+            .retain(|_, operation| operation.client != client);
+    }
 }
 #[derive(Default)]
 pub struct Bridge {
@@ -281,6 +373,7 @@ impl Bridge {
         commit_opened_config(&mut state, config);
         Ok(true)
     }
+    #[cfg(test)]
     pub fn supports_tab_focus(&self, browser: &Browser) -> bool {
         self.state.lock().ok().is_some_and(|state| {
             state
@@ -303,6 +396,7 @@ impl Bridge {
         })
     }
 
+    #[cfg(test)]
     pub fn refresh_focus_profiles(&self, cancelled: &AtomicBool) -> bool {
         let connected = self.state.lock().ok().is_some_and(|state| {
             state
@@ -319,117 +413,6 @@ impl Bridge {
         }
         self.capture_focus_snapshots(cancelled);
         true
-    }
-
-    pub fn focus_restored_tabs(
-        &self,
-        app: &AppHandle,
-        workspace: &crate::workspaces::Workspace,
-        results: &[RestoreResult],
-        cancelled: &AtomicBool,
-    ) -> Vec<usize> {
-        let requested: Vec<_> = workspace
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| {
-                (results.get(index).is_some_and(|result| result.restored)
-                    && item
-                        .browser
-                        .as_ref()
-                        .is_some_and(|browser| browser.tabs.len() > 1))
-                .then_some(index)
-            })
-            .collect();
-        if requested.is_empty() || cancelled.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
-        let capable: HashSet<_> = self
-            .state
-            .lock()
-            .ok()
-            .map(|state| {
-                state
-                    .connections
-                    .iter()
-                    .filter(|connection| {
-                        connection.supports_focus
-                            && connection.updated.elapsed() < Duration::from_secs(15)
-                    })
-                    .map(|connection| connection.client_id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if capable.is_empty() {
-            return requested;
-        }
-        // Include competing browser windows on other virtual desktops; the
-        // extension can report those windows even though restore targets only
-        // the current desktop.
-        let observation_deadline = Instant::now() + Duration::from_secs(8);
-        let snapshots = self.capture_focus_snapshots_until(cancelled, observation_deadline);
-        let plans = focus_plans_after_launch(
-            workspace,
-            results,
-            &requested,
-            &capable,
-            &snapshots,
-            cancelled,
-            observation_deadline,
-            || {
-                let before = crate::platform::snapshot_for_restore(app).ok()?;
-                let after = crate::platform::snapshot_for_restore(app).ok()?;
-                Some((before, after))
-            },
-            std::thread::sleep,
-        );
-        if cancelled.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
-        let mut waiting = Vec::new();
-        if let Ok(mut state) = self.state.lock() {
-            if cancelled.load(Ordering::Relaxed) {
-                return Vec::new();
-            }
-            for (index, client, command) in plans {
-                waiting.push((index, client.clone(), command.id.clone()));
-                state.focus_pending.entry(client).or_default().push(command);
-            }
-        }
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while !waiting.is_empty() && Instant::now() < deadline && !cancelled.load(Ordering::Relaxed)
-        {
-            let finished = self.state.lock().ok().is_none_or(|state| {
-                waiting
-                    .iter()
-                    .all(|(_, _, id)| state.focus_results.contains_key(id))
-            });
-            if finished {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let mut succeeded = HashSet::new();
-        if let Ok(mut state) = self.state.lock() {
-            for (index, client, id) in waiting {
-                if state.focus_results.remove(&id) == Some(true) {
-                    succeeded.insert(index);
-                }
-                if let Some(commands) = state.focus_pending.get_mut(&client) {
-                    commands.retain(|command| command.id != id);
-                }
-            }
-            state
-                .focus_pending
-                .retain(|_, commands| !commands.is_empty());
-        }
-        if cancelled.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
-        requested
-            .into_iter()
-            .filter(|index| !succeeded.contains(index))
-            .collect()
     }
 
     pub fn set_active(
@@ -639,10 +622,12 @@ impl Bridge {
             }
         }
     }
+    #[cfg(test)]
     fn capture_focus_snapshots(&self, cancelled: &AtomicBool) -> CapturedSnapshots {
         self.capture_focus_snapshots_until(cancelled, Instant::now() + Duration::from_secs(8))
     }
 
+    #[cfg(test)]
     fn capture_focus_snapshots_until(
         &self,
         cancelled: &AtomicBool,
@@ -726,7 +711,14 @@ impl Bridge {
                     .into(),
             );
         }
-        if has_other_live_item(&state, id, &saved_window_key(saved), client_id, window_id) {
+        if has_other_live_item(
+            &state,
+            id,
+            &saved_window_key(saved),
+            client_id,
+            window_id,
+            saved.browser.as_ref().map(|browser| browser.kind),
+        ) {
             return Err("Another browser has live updates for this destination. Turn those updates off, then try again.".into());
         }
         action()
@@ -1022,76 +1014,6 @@ pub fn bridge_status(app: AppHandle) -> Result<BridgeInfo, String> {
 pub fn browser_profiles(browser: BrowserKind) -> Vec<serde_json::Value> {
     profiles(browser)
 }
-#[tauri::command]
-pub async fn current_browser_tabs(
-    app: AppHandle,
-    window_id: String,
-    pid: u32,
-) -> Result<Option<Browser>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let bridge = app.state::<Bridge>();
-        let snapshots = bridge.capture_snapshots_with_discovery(true, false);
-        tabs_for_native_window(&app, &snapshots, &window_id, pid)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-fn tabs_for_native_window(
-    app: &AppHandle,
-    snapshots: &CapturedSnapshots,
-    window_id: &str,
-    pid: u32,
-) -> Result<Option<Browser>, String> {
-    let snapshot = crate::platform::desktop_snapshot(app)?;
-    let targets = {
-        let bridge = app.state::<Bridge>();
-        let state = bridge.state.lock().map_err(|e| e.to_string())?;
-        let mut targets = HashSet::from([(window_id.to_string(), pid)]);
-        for active in state
-            .config
-            .active
-            .values()
-            .chain(state.config.opened.values())
-        {
-            for (index, _) in active
-                .saved
-                .iter()
-                .enumerate()
-                .filter(|(_, saved)| saved.0 == window_id && saved.1 == pid)
-            {
-                if let Some(Some(target)) = active.targets.get(index) {
-                    targets.insert(target.clone());
-                }
-            }
-        }
-        targets
-    };
-    let matches: Vec<_> = snapshot
-        .windows
-        .iter()
-        .filter(|entry| targets.contains(&(entry.window.id.clone(), entry.window.pid)))
-        .collect();
-    let [matched] = matches.as_slice() else {
-        return Ok(None);
-    };
-    let target = (matched.window.id.clone(), matched.window.pid);
-    let mut captured = crate::workspaces::capture(
-        snapshot
-            .windows
-            .into_iter()
-            .map(|entry| entry.window)
-            .collect(),
-        String::new(),
-    );
-    snapshots.enrich(&mut captured.items);
-    Ok(captured
-        .items
-        .into_iter()
-        .find(|item| item.window.id == target.0 && item.window.pid == target.1)
-        .and_then(|item| item.browser))
-}
-
 // Explicit extension links survive native window recreation during a browser
 // session. Use them ahead of title/geometry matching, but never choose between
 // multiple windows linked to the same saved browser.
@@ -1188,6 +1110,7 @@ pub struct WorkspaceTabUpdate {
 enum TabUpdateFailure {
     ExtensionDidNotRespond,
     WindowNotMatched,
+    OtherLiveWriter,
 }
 
 #[derive(Serialize)]
@@ -1591,6 +1514,7 @@ pub async fn workspace_move_to_desktop(
     .map_err(|error| error.to_string())?
 }
 
+#[cfg(test)]
 fn location_tab_updates(
     workspace: &crate::workspaces::Workspace,
     location: &Location,
@@ -1685,6 +1609,7 @@ fn location_tab_updates(
         .collect()
 }
 
+#[cfg(test)]
 fn selected_location<'a>(
     locations: &'a [Location],
     desktop_id: Option<&str>,
@@ -2030,6 +1955,73 @@ fn browser_locations(
     locations_for_workspace(workspace, &inferred_active, desktop)
 }
 
+// A native title or desktop is not proof that a browser-extension window owns
+// a saved item. Only copy tabs from a uniquely linked extension window.
+fn linked_workspace_tab_updates(
+    workspace: &crate::workspaces::Workspace,
+    state: &State,
+    snapshots: &[Snapshot],
+) -> (Vec<WorkspaceTabUpdate>, bool) {
+    let mut conflict = false;
+    let updates = workspace
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let browser_kind = item.browser.as_ref()?.kind;
+            let saved = saved_window_key(item);
+            if workspace
+                .items
+                .iter()
+                .filter(|other| saved_window_key(other) == saved)
+                .count()
+                != 1
+            {
+                return None;
+            }
+            // Check live ownership before collecting a unique snapshot. If
+            // two linked windows both respond, the snapshot lookup itself is
+            // ambiguous and would otherwise hide the live-writer conflict.
+            let competing_live = state.config.browser_bindings.iter().any(|binding| {
+                binding.destination_id == workspace.id
+                    && binding.saved == saved
+                    && snapshots.iter().any(|snapshot| {
+                        snapshot.browser == browser_kind
+                            && snapshot.client_id == binding.client_id
+                            && snapshot.session_id == binding.session_id
+                            && snapshot.windows.iter().any(|window| window.id == binding.window_id)
+                    })
+                    && has_other_live_item(
+                        state,
+                        &workspace.id,
+                        &saved,
+                        &binding.client_id,
+                        binding.window_id,
+                        Some(browser_kind),
+                    )
+            });
+            if competing_live {
+                conflict = true;
+                return None;
+            }
+            let (browser, client_id, window_id) = tabs_for_linked_saved_browser(
+                snapshots,
+                &state.config.browser_bindings,
+                &workspace.id,
+                item,
+            )
+            .ok()
+            .flatten()?;
+            if has_other_live_item(state, &workspace.id, &saved, &client_id, window_id, Some(browser_kind)) {
+                conflict = true;
+                return None;
+            }
+            Some(WorkspaceTabUpdate { index, browser })
+        })
+        .collect();
+    (updates, conflict)
+}
+
 #[tauri::command]
 pub async fn current_workspace_tabs(
     app: AppHandle,
@@ -2037,26 +2029,34 @@ pub async fn current_workspace_tabs(
     desktop_id: Option<String>,
 ) -> Result<WorkspaceTabUpdates, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if desktop_id.as_deref().is_some_and(|id| !id.is_empty()) {
+            return Err(
+                "Browser tabs are synced from linked browser windows. Try the update again.".into(),
+            );
+        }
         let bridge = app.state::<Bridge>();
-        let snapshots = bridge.capture_snapshots_with_discovery(true, false);
-        let desktop = crate::platform::desktop_snapshot(&app)?;
-        let active = bridge
-            .state
-            .lock()
-            .map_err(|e| e.to_string())?
-            .config
-            .active
-            .clone();
-        let locations = browser_locations(&profile, &active, &desktop, &snapshots);
-        let updates = if let Some(location) = selected_location(&locations, desktop_id.as_deref())?
-        {
-            location_tab_updates(&profile, location, &desktop, &snapshots)
-        } else {
-            Vec::new()
+        let (version, generation) = {
+            let state = bridge.state.lock().map_err(|e| e.to_string())?;
+            (
+                destination_revision(&state.config, &profile.id)?,
+                state.ownership_generation,
+            )
         };
-        let failure = updates
-            .is_empty()
-            .then(|| tab_update_failure(&profile, &snapshots));
+        let snapshots = bridge.capture_snapshots_with_discovery(true, false);
+        let state = bridge.state.lock().map_err(|e| e.to_string())?;
+        if state.ownership_generation != generation
+            || destination_revision(&state.config, &profile.id)? != version
+        {
+            return Err("Browser links changed while syncing. Try again.".into());
+        }
+        let (updates, conflict) = linked_workspace_tab_updates(&profile, &state, &snapshots.0);
+        let failure = if conflict {
+            Some(TabUpdateFailure::OtherLiveWriter)
+        } else {
+            updates
+                .is_empty()
+                .then(|| tab_update_failure(&profile, &snapshots))
+        };
         Ok(WorkspaceTabUpdates { updates, failure })
     })
     .await
@@ -2070,45 +2070,68 @@ pub async fn update_saved_workspace_tabs(
     desktop_id: Option<String>,
 ) -> Result<SavedTabUpdate, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if desktop_id.as_deref().is_some_and(|id| !id.is_empty()) {
+            return Err(
+                "Browser tabs are synced from linked browser windows. Try the update again.".into(),
+            );
+        }
         let bridge = app.state::<Bridge>();
-        let snapshots = bridge.capture_snapshots_with_discovery(true, true);
-        let desktop = crate::platform::desktop_snapshot(&app)?;
-        let active = bridge
-            .state
-            .lock()
-            .map_err(|e| e.to_string())?
-            .config
-            .active
-            .clone();
+        let (version, generation) = {
+            let state = bridge.state.lock().map_err(|e| e.to_string())?;
+            (
+                destination_revision(&state.config, &workspace_id)?,
+                state.ownership_generation,
+            )
+        };
         let runtime = app.state::<crate::Runtime>();
+        let expected = {
+            let _guard = runtime.workspace_io.lock().map_err(|e| e.to_string())?;
+            let store = crate::workspaces::load(&app)?;
+            store
+                .profiles
+                .into_iter()
+                .find(|profile| profile.id == workspace_id)
+                .ok_or("This workspace no longer exists.")?
+        };
+        let snapshots = bridge.capture_snapshots_with_discovery(true, true);
         let _guard = runtime
             .workspace_io
             .lock()
             .map_err(|error| error.to_string())?;
+        if runtime.restoring.load(Ordering::SeqCst) {
+            return Err("Wait for the workspace to finish opening, then sync again.".into());
+        }
         let mut store = crate::workspaces::load(&app)?;
         let workspace = store
             .profiles
             .iter_mut()
             .find(|profile| profile.id == workspace_id)
             .ok_or("This workspace no longer exists.")?;
+        if revision(workspace)? != revision(&expected)? {
+            return Err("The workspace changed while syncing. Review it and try again.".into());
+        }
+        let state = bridge.state.lock().map_err(|e| e.to_string())?;
+        if state.ownership_generation != generation
+            || destination_revision(&state.config, &workspace_id)? != version
+        {
+            return Err("Browser links changed while syncing. Try again.".into());
+        }
         let total = workspace
             .items
             .iter()
             .filter(|item| has_browser(std::slice::from_ref(item)))
             .count();
-        let locations = browser_locations(workspace, &active, &desktop, &snapshots);
-        let updates = if let Some(location) = selected_location(&locations, desktop_id.as_deref())?
-        {
-            location_tab_updates(workspace, location, &desktop, &snapshots)
-        } else {
-            Vec::new()
-        };
+        let (updates, conflict) = linked_workspace_tab_updates(workspace, &state, &snapshots.0);
         let updated = updates.len();
-        let failure = (updated == 0).then(|| tab_update_failure(workspace, &snapshots));
+        let failure = if conflict {
+            Some(TabUpdateFailure::OtherLiveWriter)
+        } else {
+            (updated == 0).then(|| tab_update_failure(workspace, &snapshots))
+        };
         for update in updates {
             let item = &mut workspace.items[update.index];
             item.browser = Some(update.browser);
-            item.capture_note.clear();
+            crate::workspaces::clear_browser_capture_note(item);
         }
         if updated > 0 {
             crate::workspaces::save(&app, &store)?;
@@ -2723,18 +2746,194 @@ fn read_request_until(
     Ok((origin, data[end..end + length].to_vec()))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureCandidate {
+    id: String,
+    pid: u32,
+    revision: String,
+    app_id: String,
+    path: String,
+    rect: crate::geometry::Rect,
+    monitor: usize,
+    monitor_name: String,
+}
+
+fn capture_window_revision(
+    window: &crate::workspaces::WindowInfo,
+    extension_window: i64,
+    session: &str,
+) -> Result<String, String> {
+    revision(&(
+        &window.id,
+        window.pid,
+        &window.app_id,
+        &window.class_name,
+        &window.path,
+        &window.desktop_id,
+        &window.rect,
+        window.monitor,
+        &window.monitor_name,
+        extension_window,
+        session,
+    ))
+}
+
+// Choices with identical visible descriptions cannot be reviewed reliably.
+// Ask the user to move one of them before capturing rather than guessing.
+fn same_capture_appearance(
+    a: &crate::workspaces::WindowInfo,
+    b: &crate::workspaces::WindowInfo,
+) -> bool {
+    a.pid == b.pid
+        && a.app_id == b.app_id
+        && a.path == b.path
+        && a.rect == b.rect
+        && a.monitor == b.monitor
+        && a.monitor_name == b.monitor_name
+}
+
+fn capture_candidates(
+    windows: &[crate::workspaces::WindowInfo],
+    request: &Request,
+) -> Result<Vec<CaptureCandidate>, String> {
+    let extension_window = request.window_id.ok_or("Choose a browser window first.")?;
+    if request.session_id.is_empty()
+        || !request
+            .windows
+            .iter()
+            .any(|window| window.id == extension_window)
+    {
+        return Err("Choose an open browser window and try again.".into());
+    }
+    windows
+        .iter()
+        .filter(|window| {
+            !window.minimized
+                && window.pid != 0
+                && !window.id.is_empty()
+                && is_browser_window(window, request.browser)
+                && windows
+                    .iter()
+                    .filter(|other| {
+                        !other.minimized
+                            && is_browser_window(other, request.browser)
+                            && same_capture_appearance(window, other)
+                    })
+                    .count()
+                    == 1
+        })
+        .map(|window| {
+            Ok(CaptureCandidate {
+                id: window.id.clone(),
+                pid: window.pid,
+                revision: capture_window_revision(window, extension_window, &request.session_id)?,
+                app_id: window.app_id.clone(),
+                path: window.path.clone(),
+                rect: window.rect,
+                monitor: window.monitor,
+                monitor_name: window.monitor_name.clone(),
+            })
+        })
+        .collect()
+}
+
+fn reviewed_capture_window<'a>(
+    windows: &'a [crate::workspaces::WindowInfo],
+    request: &Request,
+    extension: &ExtensionWindow,
+) -> Result<&'a crate::workspaces::WindowInfo, String> {
+    let selection = request
+        .native_window
+        .as_ref()
+        .ok_or("Update or reload the Window Warp browser extension, then choose the desktop browser window before saving these tabs.")?;
+    if selection.id.is_empty() || selection.pid == 0 || selection.revision.is_empty() {
+        return Err("Choose the desktop browser window before saving these tabs.".into());
+    }
+    let matches: Vec<_> = windows
+        .iter()
+        .filter(|window| window.id == selection.id && window.pid == selection.pid)
+        .collect();
+    let [window] = matches.as_slice() else {
+        return Err("That desktop browser window changed. Choose it again.".into());
+    };
+    if window.minimized
+        || !is_browser_window(window, request.browser)
+        || windows
+            .iter()
+            .filter(|other| {
+                !other.minimized
+                    && is_browser_window(other, request.browser)
+                    && same_capture_appearance(window, other)
+            })
+            .count()
+            != 1
+        || capture_window_revision(window, extension.id, &request.session_id)? != selection.revision
+        || !title_matches(&window.title, &extension.title)
+    {
+        return Err("That desktop browser window changed. Choose it again.".into());
+    }
+    Ok(window)
+}
+
+fn configure_captured_browser_launch(item: &mut WorkspaceItem) -> Result<(), String> {
+    let path = std::path::Path::new(&item.window.path);
+    let resolved = path.canonicalize().map_err(|_| "Window Warp cannot find this browser's executable. Use Open here in the extension, or configure the browser in Window Warp.")?;
+    if !path.is_absolute() || !resolved.is_file() {
+        return Err("Window Warp cannot find this browser's executable. Use Open here in the extension, or configure the browser in Window Warp.".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = std::fs::metadata(&resolved)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o111
+            != 0;
+        let launcher = resolved
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        #[cfg(target_os = "linux")]
+        let sandboxed_process = {
+            let proc_root = std::path::PathBuf::from(format!("/proc/{}", item.window.pid));
+            proc_root.join("root/.flatpak-info").exists()
+                || std::fs::read_to_string(proc_root.join("cgroup"))
+                    .is_ok_and(|groups| groups.lines().any(|line| line.contains("/snap.")))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let sandboxed_process = false;
+        if !executable
+            || resolved.starts_with("/app")
+            || resolved.starts_with("/snap")
+            || resolved.starts_with("/var/lib/snapd/snap")
+            || resolved.starts_with("/var/lib/flatpak")
+            || resolved
+                .components()
+                .any(|component| component.as_os_str() == "flatpak")
+            || sandboxed_process
+            || matches!(launcher, "flatpak" | "snap")
+        {
+            return Err("This browser uses a sandboxed launcher that Window Warp cannot restore with its tabs yet. Use Open here in the extension.".into());
+        }
+    }
+    item.launch.kind = crate::workspaces::LaunchKind::Executable;
+    item.launch.program = item.window.path.clone();
+    item.launch.args.clear();
+    Ok(())
+}
+
 fn capture_extension_window(
     app: &AppHandle,
     request: &Request,
     client_id: &str,
-) -> Result<(crate::workspaces::Workspace, (String, u32)), String> {
+) -> Result<(crate::workspaces::Workspace, (String, u32), Option<String>), String> {
     let name = request.name.trim();
     if name.is_empty() || name.len() > 240 {
         return Err("Give the saved browser a name (up to 240 characters).".into());
     }
-    let window_id = request
-        .window_id
-        .ok_or("Choose a browser window to save.")?;
+    let extension = selected_extension_window(request)?;
     let snapshot = Snapshot {
         client_id: client_id.to_string(),
         session_id: request.session_id.clone(),
@@ -2744,17 +2943,20 @@ fn capture_extension_window(
         windows: request.windows.clone(),
         updated: Instant::now(),
     };
-    let mut profile = crate::workspaces::capture(crate::platform::snapshot(app)?, name.to_string());
-    // Captures also decide which native profile to restore later. A closer
-    // geometry match cannot distinguish same-title windows at different DPI.
-    let matches: Vec<_> = match_focus_snapshot(&profile.items, &snapshot)
-        .into_iter()
-        .filter(|(_, index)| snapshot.windows[*index].id == window_id)
-        .collect();
-    let [(native_index, extension_index)] = matches.as_slice() else {
-        return Err("Could not uniquely identify that browser window. Try again with the browser focused, or create a workspace in Window Warp.".into());
-    };
-    let mut item = profile.items[*native_index].clone();
+    let windows = crate::platform::snapshot(app)?;
+    let native = reviewed_capture_window(&windows, request, extension)?;
+    let mut profile = crate::workspaces::capture(vec![native.clone()], name.to_string());
+    let mut item = profile
+        .items
+        .pop()
+        .ok_or("That browser window is no longer available.")?;
+    let original_note = item.capture_note.clone();
+    let launch_warning = configure_captured_browser_launch(&mut item).err().map(|_| {
+        // Save the tabs for extension open-here, but never try to execute an
+        // unverified sandbox or missing binary from a native workspace.
+        item.launch.kind = crate::workspaces::LaunchKind::DesktopEntry;
+        "Tabs were saved. Open them here in the extension; desktop restore needs a supported browser executable configured in Window Warp.".to_string()
+    });
     if !capture_firefox_profile_is_safe(&snapshot, item.window.pid, |pid, selected| {
         crate::firefox::tracked_profile_path(pid)
             .is_some_and(|path| crate::firefox::same_tracked_profile(&path, selected) == Some(true))
@@ -2762,24 +2964,31 @@ fn capture_extension_window(
         return Err("Choose this Firefox profile in extension Settings. If it is already selected, Window Warp could not verify the profile for this window.".into());
     }
     if snapshot.browser == BrowserKind::Firefox {
-        let browser = browser_from(request, &snapshot.windows[*extension_index], None);
+        let browser = browser_from(request, extension, None);
         browser.validate()?;
         item.browser = Some(browser);
         item.capture_note.clear();
-    } else if !assign_browser(
-        &mut item,
-        &snapshot,
-        &snapshot.windows[*extension_index],
-        false,
-    ) {
+    } else if !assign_browser(&mut item, &snapshot, extension, false) {
         return Err(
             "Could not save these browser tabs. Check the selected browser profile and try again."
                 .into(),
         );
     }
+    if item.capture_note.is_empty() {
+        item.capture_note = original_note;
+    }
+    if let Some(warning) = &launch_warning {
+        if !item.capture_note.is_empty() {
+            item.capture_note.push(' ');
+        }
+        item.capture_note.push_str(warning);
+    }
+    // Profile/process inspection can take time. Confirm the exact window the
+    // user reviewed still exists with the same identity before saving it.
+    reviewed_capture_window(&crate::platform::snapshot(app)?, request, extension)?;
     let target = (item.window.id.clone(), item.window.pid);
     profile.items = vec![item];
-    Ok((profile, target))
+    Ok((profile, target, launch_warning))
 }
 
 fn capture_firefox_profile_is_safe<F>(snapshot: &Snapshot, pid: u32, verified: F) -> bool
@@ -2804,7 +3013,7 @@ fn save_browser_from_extension(
     {
         return Err("Wait for the workspace to finish opening, then save again.".into());
     }
-    let (mut profile, target) = capture_extension_window(app, request, client_id)?;
+    let (mut profile, target, launch_warning) = capture_extension_window(app, request, client_id)?;
     let window_id = request
         .window_id
         .ok_or("Choose a browser window to save.")?;
@@ -2902,13 +3111,17 @@ fn save_browser_from_extension(
             destination = Some((profile_id.clone(), profile_name.clone()));
         }
     }
-    let mut warning = None;
+    let mut warning = launch_warning;
     if let Some(config) = link_config {
         if write_config(app, &config).is_ok() {
             commit_opened_config(&mut state, config);
             destination = Some((profile_id, profile_name));
         } else {
-            warning = Some("Saved the browser, but could not link it as the current sync destination. Choose it again from the destination menu.");
+            let link_warning = "Saved the browser, but could not link it as the current sync destination. Choose it again from the destination menu.";
+            warning = Some(warning.map_or_else(
+                || link_warning.to_string(),
+                |previous| format!("{previous} {link_warning}"),
+            ));
         }
     }
     if let Some(destination) = &destination {
@@ -3027,7 +3240,10 @@ fn save_workspace_from_extension(
     {
         return Err("Wait for the workspace to finish opening, then save again.".into());
     }
-    let (profile, target) = capture_extension_window(app, request, client_id)?;
+    let (profile, target, launch_warning) = capture_extension_window(app, request, client_id)?;
+    if launch_warning.is_some() {
+        return Err("This browser cannot yet be restored as a workspace. Choose New saved browser instead; you can open those tabs in the extension.".into());
+    }
     let runtime = app.state::<crate::Runtime>();
     let _guard = runtime
         .workspace_io
@@ -3083,9 +3299,14 @@ fn save_workspace_from_extension(
         Ok(())
     };
     let _ = app.emit("warp-browser-updated", profile.id.clone());
-    Ok(
-        serde_json::json!({"saved":true,"name":profile.name,"warning":linked.err().map(|_| "Workspace saved, but its browser could not be linked. Open it in Window Warp to link it.")}),
-    )
+    let link_warning = linked.err().map(|_| "Workspace saved, but its browser could not be linked. Choose its current sync destination in the extension.");
+    let warning = match (launch_warning, link_warning) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b.to_string()),
+        (None, None) => None,
+    };
+    Ok(serde_json::json!({"saved":true,"name":profile.name,"warning":warning}))
 }
 
 fn selected_extension_window(request: &Request) -> Result<&ExtensionWindow, String> {
@@ -3170,29 +3391,28 @@ fn sync_suggestions(
     suggestions
 }
 
+const UNCONFIGURED_TARGET_BROWSER: &str = "Open this workspace in Window Warp, enable browser tab restore and choose its profile (or browser default), then save it before syncing.";
+
+fn target_browser_kind_matches(item: &WorkspaceItem, kind: BrowserKind) -> bool {
+    is_browser_kind(item, kind)
+        && item.browser.as_ref().is_none_or(|browser| browser.kind == kind)
+}
+
 fn replace_target_tabs(
     item: &mut WorkspaceItem,
     request: &Request,
     window: &ExtensionWindow,
 ) -> Result<(), String> {
-    if !is_browser_kind(item, request.browser)
-        || item
-            .browser
-            .as_ref()
-            .is_some_and(|browser| browser.kind != request.browser)
-    {
+    if !target_browser_kind_matches(item, request.browser) {
         return Err("Choose a matching browser window.".into());
     }
     require_revision(&*item, &request.expected_revision)?;
-    let mut browser = item
-        .browser
-        .clone()
-        .unwrap_or_else(|| browser_from(request, window, None));
+    let mut browser = item.browser.clone().ok_or(UNCONFIGURED_TARGET_BROWSER)?;
     browser.tabs = window.tabs.clone();
     browser.active_tab = window.active_tab;
     browser.validate()?;
     item.browser = Some(browser);
-    item.capture_note.clear();
+    crate::workspaces::clear_browser_capture_note(item);
     Ok(())
 }
 
@@ -3253,8 +3473,11 @@ fn replace_tabs_elsewhere(
     let bridge = app.state::<Bridge>();
     let state = bridge.state.lock().map_err(|error| error.to_string())?;
     let live_elsewhere = has_other_live_destination(&state, id, client_id, request.window_id);
+    let warning = live_elsewhere.then_some(
+        "Another browser has live updates for this destination and may change its tabs again.",
+    );
     Ok(
-        serde_json::json!({"updated":1,"destination":name,"itemRevision":item_revision,"warning":live_elsewhere.then_some("Another browser has live updates for this destination and may change its tabs again.")}),
+        serde_json::json!({"updated":1,"destination":name,"itemRevision":item_revision,"warning":warning}),
     )
 }
 
@@ -3277,9 +3500,18 @@ fn has_other_live_item(
     saved: &(String, u32, String, String),
     client_id: &str,
     window_id: i64,
+    kind: Option<BrowserKind>,
 ) -> bool {
     state.config.browser_bindings.iter().any(|binding| {
         &binding.saved == saved
+            && !kind.is_some_and(|kind| {
+                state.connections.iter().any(|connection| {
+                    connection.client_id == binding.client_id
+                        && connection.session_id == binding.session_id
+                        && connection.updated.elapsed() < SNAPSHOT_LIFETIME
+                        && connection.browser != kind
+                })
+            })
             && is_other_live_binding(state, binding, id, client_id, Some(window_id))
     })
 }
@@ -3352,8 +3584,11 @@ fn link_current_from_extension(
         .ok_or("The workspace changed. Choose its browser window again.")?;
     let display_name = browser_destination_name(profile, index, standalone);
     require_revision(item, &request.expected_revision)?;
-    if !is_browser_kind(item, request.browser) {
+    if !target_browser_kind_matches(item, request.browser) {
         return Err("Choose a matching browser window.".into());
+    }
+    if item.browser.is_none() {
+        return Err(UNCONFIGURED_TARGET_BROWSER.into());
     }
     let saved = saved_window_key(item);
     if profile
@@ -3389,6 +3624,16 @@ fn link_current_from_extension(
     Ok(serde_json::json!({"linked":true,"destination":display_name,"destinationId":destination_id}))
 }
 
+fn restore_warnings(results: &[RestoreResult]) -> Option<String> {
+    let mut seen = HashSet::new();
+    let warnings: Vec<_> = results
+        .iter()
+        .filter_map(|result| result.warning.as_deref())
+        .filter(|warning| seen.insert(*warning))
+        .collect();
+    (!warnings.is_empty()).then(|| warnings.join(" "))
+}
+
 fn open_from_extension(
     app: &AppHandle,
     request: &Request,
@@ -3417,29 +3662,9 @@ fn open_from_extension(
     {
         let bridge = app.state::<Bridge>();
         let mut state = bridge.state.lock().map_err(|error| error.to_string())?;
-        if state
-            .extension_operations
-            .get(client_id)
-            .is_some_and(|(_, result)| result.is_none())
-        {
-            return Err("A browser or workspace is already opening. Wait for it to finish.".into());
-        }
-        if !state.extension_operations.contains_key(client_id)
-            && state.extension_operations.len() >= 16
-        {
-            if let Some(finished) = state
-                .extension_operations
-                .iter()
-                .find_map(|(client, (_, result))| result.is_some().then(|| client.clone()))
-            {
-                state.extension_operations.remove(&finished);
-            } else {
-                return Err("Too many browser operations are active. Try again shortly.".into());
-            }
-        }
         state
             .extension_operations
-            .insert(client_id.to_string(), (operation.clone(), None));
+            .start(client_id, operation.clone(), Instant::now())?;
     }
     let app = app.clone();
     let id = id.clone();
@@ -3465,10 +3690,10 @@ fn open_from_extension(
                         .unwrap_or_else(|| {
                             "Nothing was opened. Check the saved destination in Window Warp.".into()
                         });
-                    let warning = results.iter().find_map(|result| result.warning.clone());
+                    let warning = restore_warnings(&results);
                     serde_json::json!({"done":true,"error":if let Some(warning) = warning { format!("{error} {warning}") } else { error }})
                 } else {
-                    let warning = results.iter().find_map(|result| result.warning.clone());
+                    let warning = restore_warnings(&results);
                     serde_json::json!({"done":true,"opened":opened,"failed":failed,"warning":warning})
                 }
             }
@@ -3478,11 +3703,12 @@ fn open_from_extension(
             }
         };
         if let Ok(mut state) = app.state::<Bridge>().state.lock() {
-            if let Some((id, stored)) = state.extension_operations.get_mut(&client) {
-                if id == &operation_for_thread {
-                    *stored = Some(result);
-                }
-            }
+            state.extension_operations.finish(
+                &client,
+                &operation_for_thread,
+                result,
+                Instant::now(),
+            );
         }
     });
     Ok(serde_json::json!({"operationId":operation}))
@@ -3500,6 +3726,7 @@ fn handle(
         "update",
         "disconnect",
         "set-live",
+        "capture-candidates",
         "save-browser",
         "save-workspace",
         "sync-current",
@@ -3531,6 +3758,10 @@ fn handle(
         || request.windows.len() > 100
         || request.expected_revision.len() > 100
         || request.operation_id.len() > 100
+        || request
+            .native_window
+            .as_ref()
+            .is_some_and(|window| window.id.len() > 100 || window.revision.len() > 100)
         || request
             .expected_destination_id
             .as_ref()
@@ -3571,7 +3802,7 @@ fn handle(
                 .retain(|binding| binding.client_id != client_id);
             state.ownership_generation = state.ownership_generation.wrapping_add(1);
             state.live_destinations.remove(&client_id);
-            state.extension_operations.remove(&client_id);
+            state.extension_operations.remove_client(&client_id);
             write_config(app, &state.config)?;
             return Ok(serde_json::json!({"disconnected":true}));
         }
@@ -3648,17 +3879,14 @@ fn handle(
             );
         }
         if request.action == "operation-status" {
-            let (id, result) = state
+            return state
                 .extension_operations
-                .get(&client_id)
-                .ok_or("That browser operation is no longer available.")?;
-            if id != &request.operation_id {
-                return Err("That browser operation is no longer available.".into());
-            }
-            return Ok(result
-                .clone()
-                .unwrap_or_else(|| serde_json::json!({"done":false})));
+                .status(&client_id, &request.operation_id);
         }
+    }
+    if request.action == "capture-candidates" {
+        let candidates = capture_candidates(&crate::platform::snapshot(app)?, &request)?;
+        return Ok(serde_json::json!({"candidates":candidates}));
     }
     if request.action == "create-workspace" {
         crate::app_actions::dispatch(app, "update-workspace");
@@ -3968,7 +4196,7 @@ fn handle(
                 .items
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| is_browser_kind(item, request.browser))
+                .filter(|(_, item)| target_browser_kind_matches(item, request.browser))
                 .map(|(index, item)| serde_json::json!({"index":index,"label":browser_item_label(workspace, index),"revision":revision(item).unwrap_or_default()}))
                 .collect();
             serde_json::json!({"id":workspace.id,"name":workspace.name,"items":items,"windowCount":workspace.items.len(),"revision":revision(workspace).unwrap_or_default()})
@@ -4107,10 +4335,13 @@ fn app_is_browser(item: &WorkspaceItem, kind: BrowserKind) -> bool {
     !item.window.id.is_empty() && is_browser_kind(item, kind)
 }
 pub(crate) fn is_browser_kind(item: &WorkspaceItem, kind: BrowserKind) -> bool {
+    is_browser_window(&item.window, kind)
+}
+fn is_browser_window(window: &crate::workspaces::WindowInfo, kind: BrowserKind) -> bool {
     if kind == BrowserKind::Firefox {
-        return crate::firefox::is_firefox(&item.window);
+        return crate::firefox::is_firefox(window);
     }
-    let name = item.window.app_id.to_ascii_lowercase();
+    let name = window.app_id.to_ascii_lowercase();
     [
         "chrome",
         "chromium",
@@ -4237,6 +4468,7 @@ fn match_snapshot(items: &[WorkspaceItem], snapshot: &Snapshot) -> Vec<(usize, u
 }
 // Browser and native geometry can use different DPI coordinate systems.
 // Focus only when the active title identifies exactly one window on both sides.
+#[cfg(test)]
 fn match_focus_snapshot(items: &[WorkspaceItem], snapshot: &Snapshot) -> Vec<(usize, usize)> {
     let mut pairs = Vec::new();
     for (index, item) in items.iter().enumerate() {
@@ -4259,6 +4491,7 @@ fn match_focus_snapshot(items: &[WorkspaceItem], snapshot: &Snapshot) -> Vec<(us
         .collect()
 }
 
+#[cfg(test)]
 fn focus_plans_after_launch<Observe, Pause>(
     workspace: &crate::workspaces::Workspace,
     results: &[RestoreResult],
@@ -4326,6 +4559,7 @@ where
     Vec::new()
 }
 
+#[cfg(test)]
 fn focus_plans(
     workspace: &crate::workspaces::Workspace,
     results: &[RestoreResult],
@@ -4379,6 +4613,28 @@ fn focus_plans(
         .iter()
         .filter(|snapshot| capable.contains(&snapshot.client_id))
     {
+        // The native title and the extension snapshot are captured at
+        // different times. Even two individually unique titles can have
+        // swapped between windows in that interval. Only infer a focus target
+        // when there is exactly one native and one extension window of this
+        // browser kind; otherwise report that selection needs review.
+        if observed
+            .iter()
+            .filter(|item| app_is_browser(item, snapshot.browser))
+            .count()
+            != 1
+            || snapshots
+                .0
+                .iter()
+                .filter(|other| {
+                    capable.contains(&other.client_id) && other.browser == snapshot.browser
+                })
+                .map(|other| other.windows.len())
+                .sum::<usize>()
+                != 1
+        {
+            continue;
+        }
         for (native, extension) in match_focus_snapshot(&observed, snapshot) {
             let Some(index) = owners[native].filter(|_| !ambiguous.contains(&native)) else {
                 continue;
@@ -4497,6 +4753,7 @@ fn assign_browser(
         supports_targeted_snapshot: false,
         open_guard: false,
         expected_destination_id: None,
+        native_window: None,
     };
     let mut browser = browser_from(&request, window, item.browser.as_ref());
     if snapshot.browser == BrowserKind::Firefox {
@@ -4764,17 +5021,14 @@ fn apply_verified_workspace_capture(
                     &saved_window_key(item),
                     &snapshot.client_id,
                     window.id,
+                    Some(snapshot.browser),
                 )
             {
                 return false;
             }
-            let mut browser = item.browser.clone().unwrap_or_else(|| Browser {
-                kind: snapshot.browser,
-                profile_path: snapshot.profile_path.clone(),
-                profile_name: snapshot.profile_name.clone(),
-                tabs: Vec::new(),
-                active_tab: 1,
-            });
+            let Some(mut browser) = item.browser.clone() else {
+                return false;
+            };
             browser.tabs = window.tabs.clone();
             browser.active_tab = window.active_tab;
             if browser.validate().is_err() || browsers.insert(target.item_index, browser).is_some()
@@ -4807,7 +5061,7 @@ fn apply_verified_workspace_capture(
     for (index, item) in profile.items.iter_mut().enumerate() {
         if let Some(browser) = browsers.remove(&index) {
             item.browser = Some(browser);
-            item.capture_note.clear();
+            crate::workspaces::clear_browser_capture_note(item);
         }
     }
     true
@@ -5068,6 +5322,23 @@ fn apply_owned_snapshot(
             }
         }
     }
+    // Existing destinations with no configured browser settings cannot safely
+    // inherit the sending browser's profile or silently default on restore.
+    if targets.iter().any(|target| {
+        let store = if target.saved_browser {
+            &*saved_browsers
+        } else {
+            &*workspaces
+        };
+        store
+            .profiles
+            .iter()
+            .find(|profile| profile.id == target.id)
+            .and_then(|profile| profile.items.get(target.item_index))
+            .is_some_and(|item| item.browser.is_none())
+    }) {
+        return Err(UNCONFIGURED_TARGET_BROWSER.into());
+    }
     let mut changed_workspaces = HashSet::new();
     let mut changed_browsers = HashSet::new();
     let mut destinations = HashMap::new();
@@ -5095,22 +5366,18 @@ fn apply_owned_snapshot(
         };
         // An explicit choice updates tabs only; the saved profile and launch
         // settings remain unchanged, even across Firefox profiles.
-        let mut browser = item.browser.clone().unwrap_or_else(|| Browser {
-            kind: snapshot.browser,
-            profile_path: snapshot.profile_path.clone(),
-            profile_name: snapshot.profile_name.clone(),
-            tabs: Vec::new(),
-            active_tab: 1,
-        });
+        let Some(mut browser) = item.browser.clone() else {
+            continue;
+        };
         browser.tabs = extension.tabs.clone();
         browser.active_tab = extension.active_tab;
         if browser.validate().is_err() {
             continue;
         }
         destinations.insert(extension.id, (profile.id.clone(), display_name));
-        if item.browser.as_ref() != Some(&browser) {
+        let note_cleared = crate::workspaces::clear_browser_capture_note(item);
+        if item.browser.as_ref() != Some(&browser) || note_cleared {
             item.browser = Some(browser);
-            item.capture_note.clear();
             if target.saved_browser {
                 changed_browsers.insert(target.id);
             } else {
@@ -5169,6 +5436,7 @@ pub async fn sync_last_linked_browser(app: AppHandle) -> Result<Option<String>, 
             operation_id: String::new(), make_current: None, supports_focus: false,
             supports_targeted_snapshot: true, open_guard: false,
             expected_destination_id: Some(destination_version),
+            native_window: None,
         };
         let result = sync_current_from_extension(&app, &request, &binding.client_id, Some(generation))?;
         result.get("destination").and_then(|value| value.as_str()).map(|name| Some(name.to_string()))
@@ -5281,7 +5549,7 @@ fn sync_current_from_extension(
     )?;
     if require_latest_binding
         && state.config.browser_bindings.last().is_some_and(|binding| {
-            has_other_live_item(&state, &destination.0, &binding.saved, client_id, window.id)
+            has_other_live_item(&state, &destination.0, &binding.saved, client_id, window.id, Some(request.browser))
         })
     {
         return Err("Another browser has live updates for this destination. Turn those updates off, then try the sync shortcut again.".into());
@@ -5563,6 +5831,89 @@ mod tests {
         geometry::Rect,
         workspaces::{LaunchSpec, WindowInfo},
     };
+
+    #[test]
+    fn opener_keeps_later_browser_selection_warnings_without_duplicates() {
+        let result = |label: &str, warning: &str| RestoreResult {
+            label: label.into(),
+            restored: true,
+            launched: false,
+            error: None,
+            warning: Some(warning.into()),
+            target: None,
+        };
+        let results = [
+            result("Editor", "Choose the sync destination again."),
+            result("Browser", "Check the selected browser tab."),
+            result("Other browser", "Check the selected browser tab."),
+        ];
+        let warning = restore_warnings(&results).unwrap();
+        assert!(warning.contains("Choose the sync destination again."));
+        assert_eq!(warning.matches("Check the selected browser tab.").count(), 1);
+    }
+
+    #[test]
+    fn opening_a_second_item_keeps_the_first_result_for_its_owner() {
+        let now = Instant::now();
+        let mut operations = ExtensionOperations::default();
+        operations.start("firefox", "first".into(), now).unwrap();
+        assert_eq!(
+            operations.status("firefox", "first").unwrap()["done"],
+            false
+        );
+        assert!(operations
+            .start("firefox", "too-early".into(), now)
+            .is_err());
+        operations.finish(
+            "firefox",
+            "first",
+            serde_json::json!({"done":true,"opened":1}),
+            now,
+        );
+        operations.start("firefox", "second".into(), now).unwrap();
+        assert_eq!(operations.status("firefox", "first").unwrap()["opened"], 1);
+        assert!(operations.status("other-profile", "first").is_err());
+        operations.finish(
+            "firefox",
+            "second",
+            serde_json::json!({"done":true,"opened":2}),
+            now,
+        );
+        assert_eq!(operations.status("firefox", "second").unwrap()["opened"], 2);
+        operations.remove_client("firefox");
+        assert!(operations.status("firefox", "first").is_err());
+        assert!(operations.status("firefox", "second").is_err());
+    }
+
+    #[test]
+    fn opener_capacity_never_evicts_an_unread_result() {
+        let now = Instant::now();
+        let mut operations = ExtensionOperations::default();
+        for index in 0..MAX_EXTENSION_OPERATIONS {
+            let id = index.to_string();
+            operations.start("browser", id.clone(), now).unwrap();
+            operations.finish(
+                "browser",
+                &id,
+                serde_json::json!({"done":true,"opened":index}),
+                now,
+            );
+        }
+        assert!(operations.start("browser", "extra".into(), now).is_err());
+        assert_eq!(operations.status("browser", "0").unwrap()["opened"], 0);
+        operations.start("browser", "extra".into(), now).unwrap();
+        assert_eq!(operations.status("browser", "1").unwrap()["opened"], 1);
+        assert!(operations.status("browser", "0").is_err());
+        operations.finish("browser", "extra", serde_json::json!({"done":true}), now);
+        operations
+            .start(
+                "browser",
+                "after-expiry".into(),
+                now + EXTENSION_OPERATION_LIFETIME,
+            )
+            .unwrap();
+        assert!(operations.status("browser", "1").is_err());
+    }
 
     #[test]
     fn firefox_addon_url_defaults_to_the_published_listing() {
@@ -6088,6 +6439,254 @@ mod tests {
     }
 
     #[test]
+    fn saving_tabs_requires_a_reviewed_current_native_window() {
+        let mut request: Request = serde_json::from_value(serde_json::json!({
+            "action":"save-browser", "browser":"chromium", "sessionId":"session",
+            "windowId":1, "windows":[{"id":1,"title":"Example","activeTab":1,
+              "tabs":[{"url":"https://example.test/","title":"Example"}]}]
+        }))
+        .unwrap();
+        let native = item("window-1", "Example - Google Chrome", 10).window;
+        let mut edge = item("window-2", "Example - Microsoft Edge", 10).window;
+        edge.app_id = "msedge.exe".into();
+        edge.path = "msedge.exe".into();
+        let mut minimized = native.clone();
+        minimized.id = "minimized".into();
+        minimized.minimized = true;
+        let windows = vec![native.clone(), edge, minimized];
+        let candidates = capture_candidates(&windows, &request).unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert!(
+            !serde_json::to_string(&candidates)
+                .unwrap()
+                .contains("Example"),
+            "native page titles, including private ones, are not disclosed to the extension"
+        );
+        assert!(reviewed_capture_window(&windows, &request, &request.windows[0]).is_err());
+        request.native_window = Some(NativeWindowSelection {
+            id: candidates[0].id.clone(),
+            pid: candidates[0].pid,
+            revision: candidates[0].revision.clone(),
+        });
+        assert_eq!(
+            reviewed_capture_window(&windows, &request, &request.windows[0])
+                .unwrap()
+                .id,
+            native.id
+        );
+        let mut changed = native.clone();
+        changed.path = "other-browser.exe".into();
+        assert!(reviewed_capture_window(&[changed], &request, &request.windows[0]).is_err());
+        request.session_id = "restarted".into();
+        assert!(reviewed_capture_window(&windows, &request, &request.windows[0]).is_err());
+        request.session_id = "session".into();
+        let mut twin = native.clone();
+        twin.id = "other-desktop-window".into();
+        assert!(
+            capture_candidates(&[native.clone(), twin.clone()], &request)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(reviewed_capture_window(
+            &[native.clone(), twin.clone()],
+            &request,
+            &request.windows[0]
+        )
+        .is_err());
+        twin.rect.x += 100;
+        assert_eq!(
+            capture_candidates(&[native, twin], &request).unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn reviewed_browser_capture_uses_an_executable_for_native_tab_restore() {
+        let mut captured = item("desktop-window", "Example", 10);
+        captured.window.path = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        captured.launch.kind = crate::workspaces::LaunchKind::DesktopEntry;
+        captured.launch.program = "browser.desktop".into();
+        configure_captured_browser_launch(&mut captured).unwrap();
+        assert_eq!(
+            captured.launch.kind,
+            crate::workspaces::LaunchKind::Executable
+        );
+        assert_eq!(captured.launch.program, captured.window.path);
+        for kind in [BrowserKind::Firefox, BrowserKind::Chromium] {
+            let browser = Browser {
+                kind,
+                active_tab: 1,
+                tabs: snapshot().windows[0].tabs.clone(),
+                ..Default::default()
+            };
+            assert!(browser.launch_commands(&captured.launch, true).is_ok());
+        }
+        captured.window.path = String::new();
+        assert!(configure_captured_browser_launch(&mut captured).is_err());
+    }
+
+    #[test]
+    fn linked_workspace_updates_do_not_guess_from_titles_or_copy_sender_profiles() {
+        let mut saved = item("edge", "Example", 10);
+        saved.window.app_id = "msedge.exe".into();
+        saved.window.path = "msedge.exe".into();
+        saved.browser = Some(Browser {
+            kind: BrowserKind::Chromium,
+            profile_path: "edge-profile".into(),
+            profile_name: "Edge".into(),
+            tabs: vec![Tab {
+                url: "https://saved.test/".into(),
+                title: String::new(),
+            }],
+            active_tab: 1,
+        });
+        let workspace = crate::workspaces::Workspace {
+            id: "work".into(),
+            name: "Work".into(),
+            platform: "windows".into(),
+            items: vec![saved.clone()],
+        };
+        let mut incoming = snapshot();
+        incoming.profile_path = "chrome-profile".into();
+        let mut state = State::default();
+        assert!(
+            linked_workspace_tab_updates(&workspace, &state, &[incoming.clone()])
+                .0
+                .is_empty()
+        );
+        state.config.browser_bindings.push(test_browser_binding(
+            "fixture", "session", 1, "work", &saved,
+        ));
+        let (updates, conflict) =
+            linked_workspace_tab_updates(&workspace, &state, &[incoming.clone()]);
+        assert!(!conflict);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].browser.tabs[0].url, "https://example.test/");
+        assert_eq!(updates[0].browser.profile_path, "edge-profile");
+        state.config.browser_bindings.push(test_browser_binding(
+            "fixture", "session", 2, "work", &saved,
+        ));
+        state.config.live_clients.insert("fixture".into(), true);
+        let (updates, conflict) =
+            linked_workspace_tab_updates(&workspace, &state, &[incoming.clone()]);
+        assert!(updates.is_empty());
+        assert!(conflict);
+        let mut both = incoming.clone();
+        let mut second_window = both.windows[0].clone();
+        second_window.id = 2;
+        second_window.tabs[0].url = "https://other-writer.test/".into();
+        both.windows.push(second_window);
+        let (updates, conflict) = linked_workspace_tab_updates(&workspace, &state, &[both.clone()]);
+        assert!(updates.is_empty(), "neither competing writer may be chosen");
+        assert!(conflict, "two responding linked writers still report the live conflict");
+        let mut unconfigured = workspace.clone();
+        unconfigured.items[0].browser = None;
+        assert!(!linked_workspace_tab_updates(&unconfigured, &state, &[both.clone()]).1);
+        let mut wrong_kind = both.clone();
+        wrong_kind.browser = BrowserKind::Firefox;
+        assert!(!linked_workspace_tab_updates(&workspace, &state, &[wrong_kind]).1);
+
+        let mut other_item = saved.clone();
+        other_item.window.id = "other-item".into();
+        let mut other_window = both.windows[0].clone();
+        other_window.id = 3;
+        other_window.tabs[0].url = "https://uncontested.test/".into();
+        both.windows.push(other_window);
+        state.config.browser_bindings.push(test_browser_binding(
+            "fixture", "session", 3, "work", &other_item,
+        ));
+        let mut partial = workspace.clone();
+        partial.items.push(other_item);
+        let (updates, conflict) = linked_workspace_tab_updates(&partial, &state, &[both]);
+        assert!(conflict);
+        assert_eq!(updates.len(), 1, "an unrelated linked item can still update");
+        assert_eq!(updates[0].index, 1);
+        assert_eq!(updates[0].browser.tabs[0].url, "https://uncontested.test/");
+
+        let mut restarted = incoming;
+        restarted.session_id = "restarted".into();
+        assert!(
+            linked_workspace_tab_updates(&workspace, &state, &[restarted])
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn one_time_sync_requires_explicit_configuration_for_unknown_destination() {
+        let mut target = item("edge", "Example", 10);
+        target.window.app_id = "msedge.exe".into();
+        let mut request: Request = serde_json::from_value(serde_json::json!({
+            "action":"update-elsewhere", "browser":"chromium", "profilePath":"chrome-profile"
+        }))
+        .unwrap();
+        request.expected_revision = revision(&target).unwrap();
+        target.capture_note = "Existing launch warning".into();
+        request.expected_revision = revision(&target).unwrap();
+        assert_eq!(
+            replace_target_tabs(&mut target, &request, &snapshot().windows[0]).unwrap_err(),
+            UNCONFIGURED_TARGET_BROWSER
+        );
+        assert!(target.browser.is_none());
+        assert_eq!(target.capture_note, "Existing launch warning");
+    }
+
+    #[test]
+    fn configured_browser_kind_cannot_link_or_conflict_as_another_kind() {
+        let mut saved = item("mixed", "Browser", 10);
+        saved.window.app_id = "msedge.exe".into();
+        saved.window.path = "C:/Firefox/firefox.exe".into();
+        saved.browser = Some(Browser {
+            kind: BrowserKind::Chromium,
+            active_tab: 1,
+            tabs: snapshot().windows[0].tabs.clone(),
+            ..Default::default()
+        });
+        assert!(is_browser_kind(&saved, BrowserKind::Firefox));
+        assert!(target_browser_kind_matches(&saved, BrowserKind::Chromium));
+        assert!(!target_browser_kind_matches(&saved, BrowserKind::Firefox));
+
+        let workspace = crate::workspaces::Workspace {
+            id: "work".into(),
+            name: "Work".into(),
+            platform: "windows".into(),
+            items: vec![saved.clone()],
+        };
+        let mut state = State::default();
+        state.config.browser_bindings.push(test_browser_binding(
+            "fixture", "session", 1, "work", &saved,
+        ));
+        state.config.browser_bindings.push(test_browser_binding(
+            "firefox-client", "firefox-session", 2, "work", &saved,
+        ));
+        state.config.live_clients.insert("firefox-client".into(), true);
+        state.connections.push(Connection {
+            client_id: "firefox-client".into(),
+            session_id: "firefox-session".into(),
+            browser: BrowserKind::Firefox,
+            updated: Instant::now(),
+            supports_focus: false,
+        });
+        let chrome = snapshot();
+        let mut firefox = chrome.clone();
+        firefox.client_id = "firefox-client".into();
+        firefox.session_id = "firefox-session".into();
+        firefox.browser = BrowserKind::Firefox;
+        firefox.windows[0].id = 2;
+        let snapshots = [chrome, firefox];
+        let (updates, conflict) = linked_workspace_tab_updates(&workspace, &state, &snapshots);
+        assert_eq!(updates.len(), 1);
+        assert!(!conflict, "a confirmed different kind is not a writer for this item");
+        state.connections.clear();
+        let (updates, conflict) = linked_workspace_tab_updates(&workspace, &state, &snapshots[..1]);
+        assert_eq!(updates.len(), 1);
+        assert!(!conflict, "a disconnected client cannot block updates indefinitely");
+    }
+
+    #[test]
     fn sync_suggestions_require_two_distinct_urls_and_respect_browser_profiles() {
         let mut live = snapshot().windows.remove(0);
         live.tabs.push(Tab {
@@ -6163,6 +6762,7 @@ mod tests {
             }],
             active_tab: 1,
         });
+        target.capture_note = crate::workspaces::BROWSER_CAPTURE_NOTE.into();
         let mut request: Request = serde_json::from_value(serde_json::json!({
             "token":"fixture", "action":"update-elsewhere", "browser":"chromium"
         }))
@@ -6175,11 +6775,19 @@ mod tests {
         assert_eq!(browser.profile_path, "target-profile");
         assert_eq!(browser.profile_name, "Target");
         assert_eq!(browser.tabs[0].url, "https://example.test/");
+        assert!(target.capture_note.is_empty(), "successful tab sync clears the obsolete setup hint");
         let changed = serde_json::to_value(&target).unwrap();
         assert!(replace_target_tabs(&mut target, &request, &window).is_err());
         assert_eq!(serde_json::to_value(&target).unwrap(), changed);
         request.expected_revision.clear();
         assert!(replace_target_tabs(&mut target, &request, &window).is_err());
+        target.capture_note = format!("{} Review the launch command.", crate::workspaces::BROWSER_CAPTURE_NOTE);
+        request.expected_revision = revision(&target).unwrap();
+        replace_target_tabs(&mut target, &request, &window).unwrap();
+        assert_eq!(target.capture_note, "Review the launch command.");
+        request.expected_revision = revision(&target).unwrap();
+        replace_target_tabs(&mut target, &request, &window).unwrap();
+        assert_eq!(target.capture_note, "Review the launch command.");
     }
 
     #[test]
@@ -6533,6 +7141,75 @@ mod tests {
             warning: None,
             target: Some((target.window.id.clone(), target.window.pid)),
         };
+        let captured = CapturedSnapshots(vec![live]);
+        assert!(focus_plans(
+            &workspace,
+            std::slice::from_ref(&result),
+            &[target.window.clone(), other.window],
+            &captured,
+            &HashSet::from(["fixture".to_string()]),
+        )
+        .is_empty());
+        assert!(
+            focus_plans(
+                &workspace,
+                &[result],
+                &[target.window],
+                &captured,
+                &HashSet::from(["fixture".to_string()]),
+            )
+            .is_empty(),
+            "an extra extension window is ambiguous even if native enumeration missed it"
+        );
+    }
+
+    #[test]
+    fn focus_rejects_stale_distinct_titles_that_point_to_another_window() {
+        let mut target = item("target", "Example - Google Chrome", 10);
+        let tabs = vec![
+            Tab {
+                url: "https://example.test/".into(),
+                title: "Example".into(),
+            },
+            Tab {
+                url: "https://second.test/".into(),
+                title: "Second".into(),
+            },
+        ];
+        target.browser = Some(Browser {
+            kind: BrowserKind::Chromium,
+            tabs: tabs.clone(),
+            active_tab: 2,
+            ..Default::default()
+        });
+        let other = item("other", "Second - Google Chrome", 1010);
+        let mut live = snapshot();
+        // The target has already changed title. The other window now has its
+        // old title and, coincidentally, the selected saved URL.
+        live.windows[0].title = "Second".into();
+        live.windows[0].tabs = vec![Tab {
+            url: "https://different.test/".into(),
+            title: "Second".into(),
+        }];
+        let mut wrong = live.windows[0].clone();
+        wrong.id = 2;
+        wrong.title = "Example".into();
+        wrong.tabs = tabs;
+        live.windows.push(wrong);
+        let workspace = crate::workspaces::Workspace {
+            id: "work".into(),
+            name: "Work".into(),
+            platform: std::env::consts::OS.into(),
+            items: vec![target.clone()],
+        };
+        let result = RestoreResult {
+            label: "Browser".into(),
+            restored: true,
+            launched: false,
+            error: None,
+            warning: None,
+            target: Some((target.window.id.clone(), target.window.pid)),
+        };
         assert!(focus_plans(
             &workspace,
             &[result],
@@ -6775,7 +7452,12 @@ mod tests {
     #[test]
     fn relinking_within_a_workspace_moves_the_claim_and_changes_the_sync_revision() {
         let first = item("saved-a", "Example", 10);
-        let second = item("saved-b", "Example", 10);
+        let mut second = item("saved-b", "Example", 10);
+        second.browser = Some(Browser {
+            kind: BrowserKind::Chromium,
+            active_tab: 1,
+            ..Default::default()
+        });
         let owner = Active {
             id: "work".into(),
             targets: vec![Some(("open".into(), 1)), None],
@@ -7030,7 +7712,8 @@ mod tests {
             "work",
             &saved_window_key(&first),
             "fixture",
-            1
+            1,
+            None
         ));
         state.config.browser_bindings.push(test_browser_binding(
             "fixture", "session", 3, "work", &first,
@@ -7040,7 +7723,8 @@ mod tests {
             "work",
             &saved_window_key(&first),
             "fixture",
-            1
+            1,
+            None
         ));
     }
 
@@ -7243,6 +7927,22 @@ mod tests {
                 .profile_path,
             "profile-a"
         );
+        saved.profiles[0].items[0].capture_note = format!(
+            "{} Review the launch command.",
+            crate::workspaces::BROWSER_CAPTURE_NOTE
+        );
+        let (_, changed, _) = apply_owned_snapshot(
+            &mut workspaces,
+            &mut saved,
+            &config.opened,
+            &config.browser_bindings,
+            &[],
+            &incoming,
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(changed, vec!["a"], "note-only cleanup must be persisted");
+        assert_eq!(saved.profiles[0].items[0].capture_note, "Review the launch command.");
     }
 
     #[test]
@@ -7291,7 +7991,12 @@ mod tests {
 
     #[test]
     fn sync_binding_rejects_competing_live_writers_across_browser_profiles() {
-        let saved_item = item("saved", "Example", 10);
+        let mut saved_item = item("saved", "Example", 10);
+        saved_item.browser = Some(Browser {
+            kind: BrowserKind::Chromium,
+            active_tab: 1,
+            ..Default::default()
+        });
         let mut saved = crate::workspaces::WorkspaceStore {
             version: 1,
             profiles: vec![crate::workspaces::Workspace {
@@ -7369,7 +8074,12 @@ mod tests {
         )
         .unwrap_err()
         .contains("Two browser windows"));
-        assert!(saved.profiles[0].items[0].browser.is_none());
+        assert!(saved.profiles[0].items[0]
+            .browser
+            .as_ref()
+            .unwrap()
+            .tabs
+            .is_empty());
         assert!(apply_owned_snapshot(
             &mut spaces,
             &mut saved,
@@ -7985,7 +8695,12 @@ mod tests {
 
     #[test]
     fn live_tabs_follow_reordered_items_and_independent_saved_browsers() {
-        let browser = item("saved-browser", "Example", 10);
+        let mut browser = item("saved-browser", "Example", 10);
+        browser.browser = Some(Browser {
+            kind: BrowserKind::Chromium,
+            active_tab: 1,
+            ..Default::default()
+        });
         let other = item("saved-other", "Other", 910);
         let profile = crate::workspaces::Workspace {
             id: "saved".into(),

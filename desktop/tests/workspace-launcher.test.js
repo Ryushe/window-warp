@@ -157,6 +157,16 @@ test("location and partial restore failures remain visible without claiming succ
     assert.equal(partial.calls.some(call => call.command === "hide_workspace_launcher"), false);
 });
 
+test("closing a successful restore notice returns to the workspace", async () => {
+    const app = await fixture({restored:[{label:"Firefox", restored:true, warning:"Check the selected browser tab."}]});
+    await app.press('[data-action="open"][data-id="work"]');
+    assert.match(app.document.querySelector("#launcher-results").textContent, /Check the selected browser tab/);
+    assert.equal(app.calls.some(call => call.command === "hide_workspace_launcher"), false);
+    assert.equal(app.document.querySelector("#launcher-results button").textContent, "Close");
+    await app.press("#launcher-results button");
+    assert.equal(app.calls.filter(call => call.command === "hide_workspace_launcher").length, 1);
+});
+
 test("a hold-menu selection uses the same safe open flow on load and on later shows", async () => {
     const desktop = {id:"d2", name:"Desktop 2", windowCount:1, current:false};
     const app = await fixture({selections:["work"], locations:[[desktop], [desktop]]});

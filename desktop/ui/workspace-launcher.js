@@ -22,6 +22,7 @@
     let workspaceStage = null;
     let choiceWorkspace = null;
     let loadFailed = false;
+    let closeAfterResults = false;
 
     function message(text, error = false) {
         status.textContent = text;
@@ -31,6 +32,7 @@
     function clearResults() {
         results.replaceChildren();
         results.hidden = true;
+        closeAfterResults = false;
     }
 
     function element(tag, className, text) {
@@ -201,14 +203,19 @@
         locations.querySelector("button")?.focus();
     }
 
-    function appendResult(text) {
+    function appendResult(text, canClose = false) {
+        closeAfterResults = results.hidden ? canClose : closeAfterResults && canClose;
         results.append(element("p", "", text));
         let dismiss = results.querySelector("button");
         if (!dismiss) {
             dismiss = element("button", "", "Dismiss results");
             dismiss.type = "button";
-            dismiss.addEventListener("click", () => { clearResults(); message(""); });
+            dismiss.addEventListener("click", () => {
+                if (closeAfterResults && !busy && !refreshing) void hide();
+                else { clearResults(); message(""); }
+            });
         }
+        dismiss.textContent = closeAfterResults ? "Close" : "Dismiss results";
         results.append(dismiss);
         results.hidden = false;
     }
@@ -219,7 +226,7 @@
         if (!issues.length) return false;
         for (const item of issues) {
             const reason = [item.error, item.warning].filter(Boolean).join(": ");
-            appendResult(`${item.label || "Window"}${reason ? ": " + reason : ": Could not open this window."}`);
+            appendResult(`${item.label || "Window"}${reason ? ": " + reason : ": Could not open this window."}`, !failed.length);
         }
         message(`Opened ${restored.length - failed.length} of ${workspace.windowCount} windows. Review the details or manage this workspace.`, failed.length > 0);
         return true;

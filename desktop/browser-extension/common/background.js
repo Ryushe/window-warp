@@ -197,9 +197,9 @@ async function snapshotRequest(action, options) {
         const result = await secureSnapshot(token, async () => {
             const sessionId = await browserSessionId();
             let open;
-            if ((settings.openHereGuard && action === "snapshot") || ["poll", "status", "link-current", "forget-window", "disconnect", "set-live", "create-workspace", "open-workspaces", "get-saved-tabs", "get-workspace-items", "rename-saved-browser", "edit-saved-browser", "edit-workspace", "delete-saved-browser", "delete-workspace", "open-saved-browser", "open-workspace", "operation-status", "focus-result"].includes(action)) open = [];
-            else if (action === "snapshot" && Number.isInteger(options.windowId)) {
-                try { open = [await api.windows.get(options.windowId, {populate:true})]; }
+            if ((settings.openHereGuard && action === "snapshot") || ["poll", "status", "capture-candidates", "link-current", "forget-window", "disconnect", "set-live", "create-workspace", "open-workspaces", "get-saved-tabs", "get-workspace-items", "rename-saved-browser", "edit-saved-browser", "edit-workspace", "delete-saved-browser", "delete-workspace", "open-saved-browser", "open-workspace", "operation-status", "focus-result"].includes(action)) open = [];
+            else if (["save-browser", "save-workspace"].includes(action) || (action === "snapshot" && Number.isInteger(options.windowId))) {
+                try { open = Number.isInteger(options.windowId) ? [await api.windows.get(options.windowId, {populate:true})] : []; }
                 catch { open = []; }
             } else open = await api.windows.getAll({populate:true, windowTypes:["normal"]});
             // A closed window may be restored under a different ID even in the
@@ -210,7 +210,7 @@ async function snapshotRequest(action, options) {
                 return {id:window.id, title:tabs.find(tab=>tab.active)?.title || "", x:window.left, y:window.top, width:window.width, height:window.height,
                     activeTab:Math.max(1, tabs.findIndex(tab=>tab.active)+1), tabs:tabs.map(tab=>({url:tab.url,title:tab.title || ""}))};
             }).filter(window => window.tabs.length > 0);
-            if (["status", "link-current"].includes(action) && Number.isInteger(options.windowId)) {
+            if (["status", "capture-candidates", "link-current"].includes(action) && Number.isInteger(options.windowId)) {
                 try {
                     const window = await api.windows.get(options.windowId, {populate:false});
                     if (!window.incognito && (!window.type || window.type === "normal") && !closingWindows.has(window.id)) {
@@ -218,7 +218,7 @@ async function snapshotRequest(action, options) {
                     }
                 } catch { /* A closed or unavailable window has no inferred destination. */ }
             }
-            const safeOptions = {...options}; delete safeOptions.token; delete safeOptions.action; delete safeOptions.windows; delete safeOptions.sessionId; delete safeOptions.restoreFromLocal; delete safeOptions.resumeGuardId; delete safeOptions.reconcileOff;
+            const safeOptions = {...options}; delete safeOptions.token; delete safeOptions.action; delete safeOptions.windows; delete safeOptions.sessionId; delete safeOptions.restoreFromLocal; delete safeOptions.resumeGuardId; delete safeOptions.reconcileOff; delete safeOptions.operationLabel;
             return {action, clientId, sessionId, installationId:await managedInstallation(), browser:firefox ? "firefox" : "chromium", supportsFocus:true, supportsTargetedSnapshot:true, openGuard:!!settings.openHereGuard, profilePath:open.length ? settings.profilePath || "" : "", profileName:open.length ? settings.profileName || "" : "", windows, ...safeOptions};
         }, allowed);
         if (["poll", "status"].includes(action) && !result.error) {
@@ -477,9 +477,9 @@ api.runtime.onStartup.addListener(poll);
 api.runtime.onInstalled.addListener(poll);
 api.storage.onChanged.addListener(changes => { if (changes.liveSharing?.newValue === false || changes.enabled?.newValue === false) { lastLiveState=""; liveEnabled=false; } if (changes.liveSharing?.newValue === true) liveBlockedAfterOpen = false; if (changes.enabled || changes.pairing || changes.liveSharing) poll(); });
 api.alarms.onAlarm.addListener(alarm => { if (alarm.name === "connection") return poll(); });
-const blockedWhileOpening = new Set(["snapshot", "update", "save-browser", "save-workspace", "sync-current", "update-elsewhere", "link-current", "open-saved-browser", "open-workspace", "create-workspace", "set-live", "disconnect"]);
+const blockedWhileOpening = new Set(["snapshot", "update", "capture-candidates", "save-browser", "save-workspace", "sync-current", "update-elsewhere", "link-current", "open-saved-browser", "open-workspace", "create-workspace", "set-live", "disconnect"]);
 api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (!["status", "open-guard-state", "snapshot", "update", "disconnect", "set-live", "save-browser", "save-workspace", "sync-current", "suggest-sync", "update-elsewhere", "link-current", "get-saved-tabs", "get-workspace-items", "open-saved-in-current", "open-saved-in-new", "rename-saved-browser", "edit-saved-browser", "edit-workspace", "delete-saved-browser", "delete-workspace", "open-saved-browser", "open-workspace", "operation-status", "create-workspace", "open-workspaces"].includes(message?.action)) return false;
+    if (!["status", "open-guard-state", "snapshot", "update", "disconnect", "set-live", "capture-candidates", "save-browser", "save-workspace", "sync-current", "suggest-sync", "update-elsewhere", "link-current", "get-saved-tabs", "get-workspace-items", "open-saved-in-current", "open-saved-in-new", "rename-saved-browser", "edit-saved-browser", "edit-workspace", "delete-saved-browser", "delete-workspace", "open-saved-browser", "open-workspace", "operation-status", "create-workspace", "open-workspaces"].includes(message?.action)) return false;
     const options = message.action === "snapshot" ? {explicit:true} : (message.options || {});
     const blockedDuringOpen = blockedWhileOpening.has(message.action) && message.action !== "disconnect" && !(message.action === "set-live" && options.live === false);
     const run = async () => {
@@ -507,6 +507,25 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             await Promise.allSettled([...inFlightRequests]);
         }
         const result = await snapshot(message.action, options);
+        if (["open-saved-browser", "open-workspace"].includes(message.action) && result?.operationId) {
+            try {
+                const operationId = result.operationId;
+                await api.storage.local.set({[`warpPendingOperation:${operationId}`]: {
+                    operationId, action:message.action, name:typeof options.operationLabel === "string" ? options.operationLabel.slice(0, 240) : "item", startedAt:Date.now()
+                }});
+            } catch {
+                result.persistenceWarning = "The opening result may be lost if this popup closes.";
+            }
+        }
+        if (message.action === "operation-status" && result?.done && typeof options.operationId === "string") {
+            try {
+                const key = `warpPendingOperation:${options.operationId}`;
+                const record = (await api.storage.local.get(key))[key];
+                if (record) await api.storage.local.set({[key]:{...record, result}});
+            } catch {
+                result.persistenceWarning = "The opening result may be lost if this popup closes.";
+            }
+        }
         if (guarded && message.action === "link-current" && result?.linked) {
             await api.storage.local.set({openHereGuard:"", openHereResume:false});
             liveBlockedAfterOpen = false;

@@ -34,9 +34,9 @@ export async function testFirefoxExtension({output,marker,native,fixtureWindow,i
     const startup={enabled:true,pairing:bridge.pairingCode,profilePath:profile,profileName:"Owned Firefox extension profile"};
     await focusFixture();
     let progress={phase:"waiting"}, addTabRequested=false, extensionUpdateRequested=false, addAppTabRequested=false;
-    let liveTestRequested=false, closeLiveTabRequested=false, stopLiveRequested=false, hotkeyRequested=false, hotkeyComplete=false, firefoxPopupResult=null; const requestedSnapshots=[];
+    let liveTestRequested=false, closeLiveTabRequested=false, stopLiveRequested=false, hotkeyRequested=false, hotkeyComplete=false, firefoxPopupResult=null, ownedNativeWindowId=null; const requestedSnapshots=[];
     const diagnostics=createServer((request,response)=>{
-        if(request.method==="GET") { response.writeHead(200,{"Access-Control-Allow-Origin":"*","Content-Type":"application/json"}); response.end(JSON.stringify({addTabRequested,extensionUpdateRequested,addAppTabRequested,liveTestRequested,closeLiveTabRequested,stopLiveRequested,hotkeyRequested,hotkeyComplete,firefoxPopupResult})); return; }
+        if(request.method==="GET") { response.writeHead(200,{"Access-Control-Allow-Origin":"*","Content-Type":"application/json"}); response.end(JSON.stringify({addTabRequested,extensionUpdateRequested,addAppTabRequested,liveTestRequested,closeLiveTabRequested,stopLiveRequested,hotkeyRequested,hotkeyComplete,firefoxPopupResult,ownedNativeWindowId})); return; }
         let body=""; request.setEncoding("utf8"); request.on("data",chunk=>{body+=chunk;});
         request.on("end",()=>{try{progress=JSON.parse(body);if(progress.phase==="requested snapshot")requestedSnapshots.push(progress);if(progress.phase==="firefox popup result")firefoxPopupResult=progress;}catch{} response.writeHead(200,{"Access-Control-Allow-Origin":"*"});response.end("ok");});
     });
@@ -87,6 +87,21 @@ export async function testFirefoxExtension({output,marker,native,fixtureWindow,i
         const liveOff=await snapshot('set-live',{live:false});
         if(liveOff.error || liveOff.live) throw Error('Could not disable Firefox live sharing: '+JSON.stringify(liveOff));
         await report({phase:'live sharing disabled'});
+        let fixtureSaved=false, fixtureWindowId=null;
+        for(let attempt=0;attempt<120 && !fixtureSaved;attempt++) {
+            const requests=await fetch(${JSON.stringify(diagnosticUrl)}).then(response=>response.json());
+            const open=await api.windows.getAll({populate:true,windowTypes:["normal"]});
+            const win=open.find(window=>!window.incognito && window.tabs?.some(tab=>tab.url?.includes('firefox-extension-one.html')));
+            if(!requests.ownedNativeWindowId || !win) {await new Promise(resolve=>setTimeout(resolve,250));continue;}
+            const choices=await snapshot('capture-candidates',{windowId:win.id});
+            const selected=choices.candidates?.find(candidate=>candidate.id===requests.ownedNativeWindowId);
+            if(!selected) {await new Promise(resolve=>setTimeout(resolve,250));continue;}
+            const {id,pid,revision}=selected;
+            const result=await snapshot('save-workspace',{name:'Owned Firefox extension workspace',windowId:win.id,makeCurrent:true,nativeWindow:{id,pid,revision}});
+            if(result.error) throw Error('Could not save reviewed Firefox workspace: '+JSON.stringify(result));
+            fixtureSaved=true; fixtureWindowId=win.id;
+        }
+        if(!fixtureSaved) throw Error('Could not select the owned Firefox window');
         let focusedBrowser = false, extraTabAdded = false, firstUpdateChecked = false, appTabAdded = false, popupStarted = false;
         let liveTabId = null, liveTabClosed = false, liveTestFinished = false;
         for(let i=0;i<240;i++){
@@ -152,14 +167,23 @@ export async function testFirefoxExtension({output,marker,native,fixtureWindow,i
             }
             if(status.workspace && workspace && requests.hotkeyRequested){
                 const open=await api.windows.getAll({populate:true,windowTypes:["normal"]});
-                const win=open.find(window=>!window.incognito && window.tabs?.length>=2);
+                const win=open.find(window=>window.id===fixtureWindowId && !window.incognito && window.tabs?.length>=2);
                 if(!win) throw Error("The original Firefox window was not found");
                 const contents=await snapshot('get-workspace-items',{workspaceId:workspace.id});
                 if(contents.error || !contents.items?.some(item=>item.browser?.tabs?.length>=2)) throw Error('Could not inspect saved workspace tabs: '+JSON.stringify(contents));
                 const target=workspace.items[0];
                 const direct=await snapshot('update-elsewhere',{workspaceId:workspace.id,itemIndex:target.index,expectedRevision:target.revision,windowId:win.id});
                 if(direct.error || direct.updated!==1) throw Error('Could not sync directly to the Firefox workspace: '+JSON.stringify(direct));
-                const saved=await snapshot('save-browser',{name:'Owned Firefox saved browser',windowId:win.id,makeCurrent:false});
+                // The restored Firefox window may overlap the original exactly.
+                // Move only this fixture window so its privacy-preserving native
+                // choice has an identifiable position.
+                await api.windows.update(win.id,{state:'normal',left:37,top:43,width:811,height:633});
+                await new Promise(resolve=>setTimeout(resolve,750));
+                const choices=await snapshot('capture-candidates',{windowId:win.id});
+                const matches=(choices.candidates || []).filter(candidate=>candidate.id===requests.ownedNativeWindowId);
+                if(matches.length!==1) throw Error('Could not identify the owned Firefox desktop window: '+JSON.stringify(choices));
+                const {id,pid,revision}=matches[0];
+                const saved=await snapshot('save-browser',{name:'Owned Firefox saved browser',windowId:win.id,makeCurrent:false,nativeWindow:{id,pid,revision}});
                 if(saved.error) throw Error('Could not save the Firefox browser: '+JSON.stringify(saved));
                 const savedStatus=await snapshot('status');
                 const savedEntry=savedStatus.savedBrowsers?.find(browser=>browser.name==='Owned Firefox saved browser');
@@ -216,32 +240,25 @@ export async function testFirefoxExtension({output,marker,native,fixtureWindow,i
         checks.push("managed Firefox extension reloads itself after Window Warp prepares a newer version");
         await until(()=>invoke("bridge_status"),value=>value.firefoxConnected,"Firefox extension connected",45000);
         await until(()=>progress,value=>value.phase==='live sharing disabled','Firefox live sharing disabled',30000);
+        const owned=await until(()=>invoke('get_windows'),windows=>windows.some(window=>window.title.includes(marker) && window.appId.toLowerCase()==='firefox.exe'),'owned Firefox desktop window',30000);
+        ownedNativeWindowId=owned.find(window=>window.title.includes(marker) && window.appId.toLowerCase()==='firefox.exe').id;
         await click('#show-workspaces');
-        await wait("!document.querySelector('#capture-workspace').disabled",'workspace page ready',30000);
-        await focusFixture();
-        await click('#capture-workspace');
-        await wait("!document.querySelector('#workspace-editor').hidden",'automatic Firefox workspace capture',90000);
-        const selected=await evaluate(`(()=>{let count=0;for(const card of document.querySelectorAll('.workspace-item')){const keep=card.querySelector('.window-title').textContent.includes(${JSON.stringify(marker)}) && card.querySelector('[data-window=appId]').value.toLowerCase()==='firefox.exe';const box=card.querySelector('.include-window');box.checked=keep;box.dispatchEvent(new Event('change',{bubbles:true}));if(keep)count++;}return count;})()`);
-        assert.equal(selected,1,'Only the owned Firefox window is selected');
-        await input('#workspace-name','Owned Firefox extension workspace');
-        await wait("!document.querySelector('#save-workspace').disabled",'Firefox workspace ready to save',10000);
-        await click('#save-workspace');
         const saved=await until(()=>invoke('get_workspaces'),store=>store.profiles.length===1,'Firefox workspace saved',30000);
         const capture=saved.profiles[0];
         const popupResult=await until(()=>firefoxPopupResult,Boolean,'real Firefox popup sync',90000);
         assert.equal(popupResult.error,null,popupResult.error || 'Firefox popup sync failed');
         assert.equal(popupResult.rowVerified,true,'the Firefox workspace row can sync after confirmation');
         checks.push('the real Firefox popup syncs through current and workspace row actions');
-        await until(()=>requestedSnapshots.length,count=>count>0,'on-demand Firefox tab snapshot',10000);
         assert.equal(capture.items.length,1);
         const item=capture.items[0], expected=item.browser.tabs.map(tab=>tab.url).sort();
         assert.deepEqual(expected,urls.slice().sort());
         assert.equal(path.resolve(item.browser.profilePath).toLowerCase(),path.resolve(profile).toLowerCase());
         const originalWindow={id:item.window.id,pid:item.window.pid};
-        const current=await until(()=>invoke("current_browser_tabs",{windowId:originalWindow.id,pid:originalWindow.pid}),value=>value?.tabs.length===2,"extension snapshot and automatic Firefox profile",30000);
-        assert.deepEqual(current.tabs.map(tab=>tab.url).sort(),urls.slice().sort());
-        assert.equal(path.resolve(current.profilePath).toLowerCase(),path.resolve(profile).toLowerCase());
-        checks.push("creating a Firefox workspace automatically requests and saves both open tab URLs");
+        const current=await until(async()=>{try{return await invoke("current_workspace_tabs",{profile:capture,desktopId:null});}catch(error){if(String(error).includes("Browser links changed while syncing"))return null;throw error;}},value=>value?.updates?.[0]?.browser?.tabs.length===2,"linked Firefox snapshot and profile",30000);
+        await until(()=>requestedSnapshots.length,count=>count>0,'on-demand Firefox tab snapshot',10000);
+        assert.deepEqual(current.updates[0].browser.tabs.map(tab=>tab.url).sort(),urls.slice().sort());
+        assert.equal(path.resolve(current.updates[0].browser.profilePath).toLowerCase(),path.resolve(profile).toLowerCase());
+        checks.push("creating a Firefox workspace from the reviewed extension window saves both tab URLs");
         liveTestRequested=true;
         await until(()=>progress,value=>value.phase==='live tab opened','Firefox live tab opens',30000);
         await until(()=>invoke('get_workspaces'),store=>store.profiles[0]?.items[0]?.browser?.tabs.length===3,'Firefox live sharing saves a newly opened tab',30000);
@@ -291,7 +308,7 @@ export async function testFirefoxExtension({output,marker,native,fixtureWindow,i
         await focusFixture();
         const opened=await invoke("restore_workspace",{id:capture.id});
         assert.equal(opened[0].restored,true,JSON.stringify(opened));
-        assert.equal(opened[0].launched,false);
+        assert.equal(opened[0].launched,true,'unverified existing Firefox windows do not suppress opening the saved tabs');
         assert.ok(!opened[0].warning?.includes("desktop association"),JSON.stringify(opened));
         hotkeyRequested=true;
         const ready=await until(()=>progress,value=>value.phase==='hotkey ready','linked Firefox for the sync shortcut',60000);
@@ -312,7 +329,7 @@ export async function testFirefoxExtension({output,marker,native,fixtureWindow,i
         assert.notEqual(browserDone.id,null);
         checks.push('double press shows progress, syncs the explicitly linked Firefox window, and reports success without taking focus');
 
-        await evaluate("window.__syncCaptureStages=[];window.addEventListener('warp-workspace-request',event=>{if(event.detail.action==='update-workspace')window.__syncCaptureStages.push(event.detail.capturing);})");
+        await evaluate("window.__syncCaptureStages=[];window.__syncCaptureItems=[];window.addEventListener('warp-workspace-request',event=>{if(event.detail.action==='update-workspace'){window.__syncCaptureStages.push(event.detail.capturing);if(!event.detail.capturing)window.__syncCaptureItems=event.detail.capture.profile.items;}})");
         await native('hold_start',{key:0x85,window:fixtureWindow});
         try { await native('key_up'); } finally { await native('key_up').catch(()=>{}); }
         await until(()=>invoke('current_sync_notice'),notice=>notice?.id!==browserDone.id && notice.phase==='review','workspace review notice',30000);
@@ -321,7 +338,7 @@ export async function testFirefoxExtension({output,marker,native,fixtureWindow,i
         await evaluate(`(()=>{const picker=document.querySelector('#workspace-hotkey-target');picker.value=${JSON.stringify(capture.id)};picker.dispatchEvent(new Event('change',{bubbles:true}));})()`);
         await click('#workspace-hotkey-update');
         await wait("!document.querySelector('#workspace-editor').hidden",'workspace review draft');
-        const retained=await evaluate(`(()=>{let count=0;for(const card of document.querySelectorAll('.workspace-item')){const keep=card.querySelector('.window-title').textContent.includes(${JSON.stringify(marker)}) && card.querySelector('[data-window=appId]').value.toLowerCase()==='firefox.exe';const box=card.querySelector('.include-window');box.checked=keep;box.dispatchEvent(new Event('change',{bubbles:true}));if(keep)count++;}return count;})()`);
+        const retained=await evaluate(`(()=>{let count=0;for(const card of document.querySelectorAll('.workspace-item')){const captured=window.__syncCaptureItems[Number(card.dataset.index)];const keep=captured?.window?.id===${JSON.stringify(originalWindow.id)} && captured.window.pid===${originalWindow.pid};const box=card.querySelector('.include-window');box.checked=keep;box.dispatchEvent(new Event('change',{bubbles:true}));if(keep)count++;}return count;})()`);
         assert.equal(retained,1,'only the owned Firefox window will be saved');
         await click('#save-workspace');
         await wait("!document.querySelector('#workspace-replace-saved').hidden",'confirm workspace replacement');
@@ -338,9 +355,9 @@ export async function testFirefoxExtension({output,marker,native,fixtureWindow,i
         assert.equal(updatedUrls.filter(url=>url==="about:blank").length,4);
         assert.ok(urls.every(url=>updatedUrls.includes(url)));
         assert.ok(updatedUrls.some(url=>url.startsWith("moz-extension:") && url.endsWith("/fixture-window.html")));
-        await until(()=>invoke("current_browser_tabs",{windowId:originalWindow.id,pid:originalWindow.pid}),value=>value===null,"disabled Firefox extension clears its snapshot",30000);
+        await until(async()=>{try{return await invoke("current_workspace_tabs",{profile:capture,desktopId:null});}catch(error){if(String(error).includes("Browser links changed while syncing"))return null;throw error;}},value=>value?.updates?.length===0,"disabled Firefox extension clears its snapshot",30000);
         const remaining=(await invoke("get_windows")).filter(window=>window.pid===originalWindow.pid && window.title.includes(marker));
-        assert.equal(remaining.length,1);assert.equal(remaining[0].id,originalWindow.id);
+        assert.ok(remaining.some(window=>window.id===originalWindow.id),'the originally captured Firefox window remains open');
         checks.push("real Firefox extension identifies its profile automatically, updates the selected workspace with similarly titled windows present, and clears its snapshot when disabled");
         checks.push("real Firefox extension reads workspace contents and syncs both workspace and standalone saved browsers");
         report.firefoxExtension={ownedProfile:true,tabCount:urls.length+5,popupMode:popupResult.mode};

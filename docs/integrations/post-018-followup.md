@@ -202,3 +202,89 @@ and hashes do not validate or identify a 0.1.9 package; build fresh artifacts.
 5. Review the exact integration diff and reconcile `main`. Stable GitHub release
    creation can trigger a Store submission; do not tag or publish until the
    release process and its required approvals and checks are complete.
+
+## 2026-11-21 release preparation checkpoint
+
+The owning branch is `codex/window-warp-018-followup` in the existing task
+worktree, based on `977c7a3cef4d7002c8246353f8ec27220df6286a`. The intended
+integration target is `origin/main`; a read-only remote check found
+`555b9f7ce244457353984d12dd9f8f62c4e48ba4` and confirmed that it is an
+ancestor of the candidate. No integration, push, tag, store submission, or
+release publication is authorized by this checkpoint.
+
+This increment retains opener results by operation ID, asks the user to choose
+an explicitly reviewed desktop browser window without exposing its title to the
+extension, and limits automatic browser updates to fresh explicit links. A
+workspace's existing browser profile is preserved; unconfigured targets need
+browser restore and a profile or default chosen before linking. Native captures
+no longer guess browser tabs from window titles. For a restored browser with
+multiple saved tabs, the saved order is kept and the restore result asks the
+user to check the selected tab; no title-based
+post-restore tab focus is performed. On Linux, a browser without
+a verified executable, including unsupported sandboxed cases, can be saved as a
+tabs-only item but cannot be captured as a desktop-restorable workspace.
+
+The normalized source archive and artifact hashes are recorded in
+`warp-release-20261121-a1/candidate-receipt.json` in the task visualization
+directory. Compare its checkpoint with the actual runtime files when rebuilding.
+
+Windows validation on this source includes 507 JavaScript tests, `npm run
+check`, and 241 Rust tests with nine ignored; the restore warning and
+live-writer regressions passed.
+The real Firefox extension, workspace and single/double sync fixture passed
+on the final runtime source using a disposable profile. Its result is
+`warp-release-20261121-a1/windows-candidate/firefox-e2e-result.json`. The
+cross-desktop variant was not run because no adjacent test desktop was
+available. The real Edge bridge fixture passed with a separate profile. The
+broader Edge fixture passed all 24 checks on the final runtime source,
+including reviewed workspace capture and two explicitly linked browser windows.
+Its stricter run also rejects capture loading errors; the result is
+`warp-release-20261121-a1/windows-candidate/edge-e2e-strict-result.json`.
+Both fixtures use synthetic non-Windows-key chords, not physical Win keys.
+
+The Windows package and Firefox/Chromium development ZIPs are local only. A
+signed, isolated MSIX install/upgrade test was attempted on the authorized PC;
+Windows required confirmation of a temporary test certificate. That prompt was
+not answered, so the test was stopped and its owned certificate and test
+identity were confirmed absent. The existing `Ryushe.WindowWarp` 0.1.8 package
+remained unchanged. Re-run the isolated test only with a user-reviewed temporary
+certificate or use a disposable signed Windows environment.
+
+Nebula, reached via Hoster, became unreachable while the
+Ubuntu and Arch candidate builders were running in the user services
+`window-warp-ubuntu-build-20261121-a1` and
+`window-warp-arch-build-20261121-a1`. Their status and outputs cannot currently
+be established. Those builds used the earlier
+`source-candidate-a1` snapshot and therefore do not include the final restore
+and sync safety changes, even if they later complete. On reconnection, inspect and clean up only
+those task-owned services, transfer the latest source, rebuild both packages,
+then run the staged pacman and Debian upgrade fixtures against the verified
+published 0.1.8 assets and rerun the private two-output KDE gesture fixture.
+The old packages, test scripts, and builder state are in
+`/home/ryushe/.cache/window-warp-release-20261121-a1` on Nebula.
+
+Before rollout, also complete the physical Windows keyboard acceptance in
+`desktop/HOOK-HANDOFF.md`, verify the KDE gestures on physical displays as
+available, confirm Microsoft Partner Center identity, and submit the Firefox
+0.1.9 add-on only after the user authorizes publication. It must be publicly
+available before the desktop update; mixed 0.1.8 and 0.1.9 versions cannot
+connect. The user explicitly requested that nothing be published yet.
+
+### Candidate artifacts and final-source checks
+
+The current Windows candidate is the unsigned MSIX
+`warp-release-20261121-a1/windows-candidate/WindowWarp_0.1.9.0_x64.msix`
+(SHA-256 `812ed86c4e466f16925e7cf218549b6c7d0f98d6f90938bab64261703c220811`).
+MakeAppx unpacked it successfully, the manifest reports 0.1.9.0, and the
+packaged executable matches the freshly built 0.1.9 executable. This is package
+assembly evidence, not a signed installation or upgrade receipt. The unsigned
+Firefox ZIP has SHA-256
+`920ab3f929ef93510ae6d3f20fe74aa05623b3d3c9f60886675fb149b67c24d4`; the
+Chromium development ZIP has SHA-256
+`6defcb94375424fdf72d0cce07cc44ce71ab856587f7832e3010cbac04868f15`.
+Their common extension assets match the current source.
+
+The latest full Windows run passed 507 JavaScript tests, `npm run check`, and
+241 Rust tests with nine ignored. The mixed-browser writer and warning-cleanup
+regressions were also reviewed independently. These checks do not replace the
+pending physical keyboard, signed MSIX lifecycle, Linux build and KDE tests.

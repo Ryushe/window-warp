@@ -104,9 +104,10 @@ with tempfile.TemporaryDirectory(prefix='window-warp-pacman-test-') as temporary
         # of the disposable root so pacman can install the package's own copy.
         shutil.copytree('/usr/lib/systemd/system', root / 'usr/lib/systemd/system', dirs_exist_ok=True,
                         symlinks=True, ignore=shutil.ignore_patterns('window-warp-kwin-companion.service'))
-    if len(sys.argv) > 2:
-        raise SystemExit('Usage: pacman-lifecycle.py [REAL_WINDOW_WARP_PACKAGE]')
-    real_package = Path(sys.argv[1]).resolve(strict=True) if len(sys.argv) == 2 else None
+    if len(sys.argv) > 3:
+        raise SystemExit('Usage: pacman-lifecycle.py [REAL_WINDOW_WARP_PACKAGE [PREVIOUS_RELEASE_PACKAGE]]')
+    real_package = Path(sys.argv[1]).resolve(strict=True) if len(sys.argv) >= 2 else None
+    previous_package = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) == 3 else None
     if real_package:
         old_version = run(['bsdtar', '-xOf', str(real_package), 'usr/lib/window-warp/kwin/package-version']).stdout.strip()
         if not old_version or any(character.isspace() for character in old_version):
@@ -125,7 +126,7 @@ with tempfile.TemporaryDirectory(prefix='window-warp-pacman-test-') as temporary
               '--config', str(root / 'etc/pacman.conf'), '--noconfirm']
     chroot = ['unshare', '-Ur', 'chroot', str(root)]
     run(pacman + ['-U', str(kwin_old)])
-    if len(sys.argv) == 2:
+    if real_package:
         dependencies = ['gcc-libs', 'glibc', 'gtk3', 'webkit2gtk-4.1', 'libayatana-appindicator',
                         'qt6-tools', 'sqlite', 'util-linux']
         packages = [make_package(work, dependency, '1-1', []) for dependency in dependencies]
@@ -189,3 +190,13 @@ with tempfile.TemporaryDirectory(prefix='window-warp-pacman-test-') as temporary
     run(pacman + ['-R', 'window-warp'])
     assert not visible.is_symlink() and not active.is_symlink() and not marker.exists(), 'removal must clean up the gate'
     print('Pacman lifecycle: old pin, migration, interruption, concurrency, KWin upgrade, rebuild, conflict and removal passed.')
+    if previous_package:
+        run(pacman + ['-U', str(kwin_old)])
+        run(pacman + ['-U', str(previous_package)])
+        assert run(pacman + ['-Q', 'window-warp']).stdout.startswith('window-warp 0.1.8-'), 'expected the previous release'
+        run(pacman + ['-U', str(real_package)])
+        assert run(pacman + ['-Q', 'window-warp']).stdout.startswith('window-warp 0.1.9-'), 'upgrade did not install the candidate'
+        assert visible.is_symlink() and active.is_symlink(), 'upgrade did not activate the matching companion'
+        assert run(pacman + ['-Qk', 'window-warp'], check=False).returncode == 0
+        run(pacman + ['-R', 'window-warp'])
+        print('Pacman lifecycle: published 0.1.8 to candidate 0.1.9 upgrade and removal passed.')

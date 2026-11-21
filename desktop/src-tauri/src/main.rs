@@ -764,9 +764,9 @@ async fn restore_destination(
                 result.warning = Some(match result.warning.take() { Some(previous) => format!("{previous} {message}"), None => message.into() });
             }
         }
-        for index in app.state::<browser_bridge::Bridge>().focus_restored_tabs(&app, &profile, &results, &runtime.cancel_restore) {
+        for index in workspaces::browser_selections_needing_review(&profile, &results) {
             if let Some(result) = results.get_mut(index) {
-                let message = "Could not confirm the saved browser tab is selected. Check the browser extension or select it manually.";
+                let message = "Could not confirm the saved browser tab is selected. Select it manually if needed.";
                 result.warning = Some(match result.warning.take() { Some(previous) => format!("{previous} {message}"), None => message.into() });
             }
         }
@@ -1139,7 +1139,6 @@ fn main() {
             browser_bridge::workspace_go_to_desktop,
             browser_bridge::workspace_move_to_desktop,
             browser_bridge::browser_profiles,
-            browser_bridge::current_browser_tabs,
             browser_bridge::sync_last_linked_browser,
             browser_bridge::sync_captured_workspace,
             sync_notice::current_sync_notice,
