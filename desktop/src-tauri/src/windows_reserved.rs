@@ -17,6 +17,7 @@ use std::{
         mpsc, Arc, Mutex, Weak,
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
 use windows_sys::Win32::{
@@ -43,6 +44,7 @@ struct GestureDown {
     press: super::gestures::HookPress,
     required: Mods,
     sequence: u64,
+    sync: Option<super::gestures::SyncCycle>,
 }
 
 enum Job {
@@ -70,6 +72,7 @@ struct Session {
     /// Foreground window at the moment Win went down, before Windows can
     /// move focus to the taskbar. Zero means unset.
     editor_hwnd: usize,
+    last_super_release: Option<Instant>,
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
@@ -164,6 +167,12 @@ pub(super) fn super_down() -> bool {
         .is_some_and(|slot| mods_from(&slot.down).super_key)
 }
 
+pub(super) fn super_recently_released() -> bool {
+    session()
+        .as_ref()
+        .is_some_and(|slot| recent_super_release(slot.last_super_release, Instant::now()))
+}
+
 pub(super) fn editor_hwnd() -> Option<usize> {
     session()
         .as_ref()
@@ -181,8 +190,10 @@ pub(super) fn start_recording(app: AppHandle, popup: bool) -> Result<(), String>
             slot.popup_recording = true;
         }
         slot.capture = true;
+        cancel_gestures(slot);
         mods_from(&slot.down).super_key
     };
+    super::gestures::cancel_for_recording();
     ensure_thread()?;
     // Do not reinstall the hook here. Unhooking while Win is down drops the
     // key-up, and the next press is then ignored.
@@ -200,6 +211,7 @@ pub(super) fn stop_recording() {
             slot.popup_recording = false;
         }
     }
+    super::gestures::finish_recording();
     stop_if_idle();
 }
 
@@ -245,6 +257,7 @@ impl Default for Session {
             capture: false,
             popup_recording: false,
             editor_hwnd: 0,
+            last_super_release: None,
         }
     }
 }
@@ -322,6 +335,7 @@ fn ensure_thread() -> Result<(), String> {
 
 enum Pending {
     Run(AppHandle, Armed, Option<super::gestures::HookPress>),
+    Tracked,
 }
 
 fn cancel_gestures(slot: &mut Session) {
@@ -348,6 +362,7 @@ fn remember_gesture(slot: &mut Session, vk: u32, required: Mods) -> super::gestu
             press: press.clone(),
             required,
             sequence: slot.gesture_sequence,
+            sync: None,
         },
     );
     press
@@ -371,6 +386,9 @@ fn release_gestures_for_key_up(slot: &mut Session, vk: u32) {
     for (_, key) in releasing {
         if let Some(gesture) = slot.gestures.remove(&key) {
             gesture.press.release();
+            if let Some(sync) = gesture.sync {
+                super::gestures::sync_up(sync);
+            }
         }
     }
 }
@@ -393,8 +411,7 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         drop(current);
         return CallNextHookEx(null_mut(), code, wp, lp);
     };
-    let super_before = mods_from(&slot.down).super_key;
-    let was_down = update_key_state(&mut slot.down, vk, up);
+    let (super_before, was_down) = record_key_event(slot, vk, up, Instant::now());
     if !up && !was_down {
         let super_after = mods_from(&slot.down).super_key;
         let win_down = is_win(vk) && !super_before && super_after;
@@ -406,7 +423,7 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         let swallowed = slot.swallowed.remove(&vk);
         release_gestures_for_key_up(slot, vk);
         drop(current);
-        super::gestures::note_release();
+        super::gestures::note_release(vk);
         return if swallowed {
             1
         } else {
@@ -510,11 +527,33 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     };
     let pending = matched.map(|hit| {
         swallow_chord(slot, vk);
-        let press = if hit.binding.action == "pull-app" {
+        let press = if matches!(
+            hit.binding.action.as_str(),
+            "pull-app" | "open-workspaces" | "sync-gesture"
+        ) {
             Some(remember_gesture(slot, vk, mods))
         } else {
             None
         };
+        if hit.binding.action == "sync-gesture" {
+            if let Some(app) = slot.app.clone() {
+                match super::gestures::sync_down(&app, &hit.binding.shortcut) {
+                    Ok(Some(sync)) => {
+                        if let Some(gesture) = slot.gestures.get_mut(&vk) {
+                            gesture.sync = Some(sync);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        let notify = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            let _ = notify.emit("warp-error", message);
+                        });
+                    }
+                }
+            }
+            return Some(Pending::Tracked);
+        }
         slot.app.clone().map(|app| Pending::Run(app, hit, press))
     });
     let eat = pending.is_some();
@@ -525,6 +564,7 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         suppress_start_menu();
     }
     match pending {
+        Some(Pending::Tracked) => 1,
         Some(Pending::Run(app, hit, press)) => {
             dispatch_hit(Some(app), hit, press);
             1
@@ -545,6 +585,9 @@ fn dispatch_hit(app: Option<AppHandle>, hit: Armed, press: Option<super::gesture
                     super::gestures::press_with_hook(&app, &hit.binding, &hit.settings, Some(press))
                 {
                     let _ = app.emit("warp-error", message);
+                    if hit.binding.action == "open-workspaces" {
+                        crate::show(&app);
+                    }
                 }
             } else {
                 super::run_binding(&app, &hit.binding, &hit.settings);
@@ -586,6 +629,21 @@ fn update_key_state(down: &mut HashSet<u32>, vk: u32, up: bool) -> bool {
     } else {
         !down.insert(vk)
     }
+}
+
+fn record_key_event(slot: &mut Session, vk: u32, up: bool, at: Instant) -> (bool, bool) {
+    let super_before = mods_from(&slot.down).super_key;
+    let was_down = update_key_state(&mut slot.down, vk, up);
+    if up && is_win(vk) && super_before && !mods_from(&slot.down).super_key {
+        slot.last_super_release = Some(at);
+    }
+    (super_before, was_down)
+}
+
+fn recent_super_release(released: Option<Instant>, now: Instant) -> bool {
+    released.is_some_and(|released| {
+        now.saturating_duration_since(released) <= Duration::from_millis(250)
+    })
 }
 
 fn key_is_down(down: &HashSet<u32>, vk: u32) -> bool {
@@ -788,6 +846,85 @@ mod tests {
             !update_key_state(&mut down, 0x5C, false),
             "each Windows key has its own physical state"
         );
+    }
+
+    #[test]
+    fn recent_super_release_uses_hook_state_and_last_held_win_key() {
+        let mut slot = Session::default();
+        let start = Instant::now();
+        record_key_event(&mut slot, 0x5B, false, start);
+        record_key_event(&mut slot, 0x5C, false, start);
+        record_key_event(&mut slot, 0x5B, true, start + Duration::from_millis(1));
+        assert!(slot.last_super_release.is_none());
+        record_key_event(&mut slot, 0x5C, true, start + Duration::from_millis(2));
+        assert_eq!(
+            slot.last_super_release,
+            Some(start + Duration::from_millis(2))
+        );
+        record_key_event(&mut slot, 0x5C, true, start + Duration::from_millis(3));
+        assert_eq!(
+            slot.last_super_release,
+            Some(start + Duration::from_millis(2))
+        );
+        assert!(recent_super_release(
+            slot.last_super_release,
+            start + Duration::from_millis(252)
+        ));
+        assert!(!recent_super_release(
+            slot.last_super_release,
+            start + Duration::from_millis(253)
+        ));
+    }
+
+    #[test]
+    fn observed_registered_sync_is_consumed_as_distinct_physical_cycles() {
+        struct RestoreSession(Option<Session>);
+        impl Drop for RestoreSession {
+            fn drop(&mut self) {
+                *SESSION.lock().unwrap() = self.0.take();
+            }
+        }
+        let mut binding = crate::config::Config::default().bindings[0].clone();
+        binding.shortcut = "Ctrl+Alt+Shift+F22".into();
+        binding.action = "sync-gesture".into();
+        let mut slot = Session::default();
+        slot.job = Job::Active(vec![Armed {
+            binding,
+            settings: Settings::default(),
+        }]);
+        slot.down.extend([0xA2, 0xA4, 0xA0]);
+        let previous = SESSION.lock().unwrap().replace(slot);
+        let _restore = RestoreSession(previous);
+
+        let key = 0x85; // F22
+        let send = |up: bool| {
+            let mut event: KBDLLHOOKSTRUCT = unsafe { std::mem::zeroed() };
+            event.vkCode = key;
+            if up {
+                event.flags = LLKHF_UP;
+            }
+            unsafe { keyboard(HC_ACTION as i32, 0, &event as *const _ as LPARAM) }
+        };
+        assert_eq!(
+            send(false),
+            1,
+            "the hook consumes the registered key-down before WM_HOTKEY"
+        );
+        let first = session().as_ref().unwrap().gestures[&key].press.clone();
+        assert_eq!(
+            send(false),
+            1,
+            "a held repeat is consumed without a new cycle"
+        );
+        assert_eq!(session().as_ref().unwrap().gesture_sequence, 1);
+        assert_eq!(send(true), 1);
+        assert!(first.is_released());
+        assert_eq!(send(false), 1);
+        let second = session().as_ref().unwrap().gestures[&key].press.clone();
+        assert!(!second.is_released());
+        assert_eq!(send(true), 1);
+        assert!(second.is_released());
+        assert_eq!(session().as_ref().unwrap().gesture_sequence, 2);
     }
 
     #[test]

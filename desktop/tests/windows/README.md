@@ -33,6 +33,8 @@ node desktop/tests/windows/native.mjs
 node desktop/tests/windows/native.mjs --quick-only
 # Check bulk shortcut editing, workspace feedback and monitor selection:
 node desktop/tests/windows/native.mjs --ux-only
+# Check the workspace launcher, favorites radial and single/double sync shortcut:
+node desktop/tests/windows/native.mjs --gestures-only
 # Test the saved-browser chooser's replacement shortcut with sample data:
 node desktop/tests/windows/native.mjs --chooser-only
 # Test moving an open workspace or switching to it on another desktop:
@@ -46,9 +48,20 @@ $env:WARP_CHROME_BINARY = 'C:\path\to\chrome-for-testing\chrome.exe'
 node desktop/tests/windows/native.mjs --workspace-slow
 ```
 
+`--fast-only` and `--hook-only` currently fail with injected input: Windows refuses
+some focus changes when app shortcuts alternate within about 80 ms, and the
+focused editor and second Win+B cases need a physical keyboard. On 2026-12-22
+both failed the same way with 0.1.8, so compare against the previous release
+before treating either as a regression. `--computer-tap-only` waits for another
+tool to press Ctrl+Alt+Shift+X.
+
+The gesture fixture saves `workspace-launcher.png` in its run directory. Its
+injected input does not replace the physical-keyboard checks in
+[`HOOK-HANDOFF.md`](../../HOOK-HANDOFF.md).
+
 Run `--desktop-only` on each supported Windows release when validating a
 release. The desktop backend uses different shell interfaces for Windows 10
-1809 through 22H2, Windows 11 22H2 and 23H2, and Windows 11 24H2 and 25H2.
+1809 through 22H2, Windows 11 22H2 and 23H2, and Windows 11 24H2 through 26H2.
 Support also depends on the installed update revision; unknown revisions fall
 back to Windows Task View. The Rust unit tests check version routing and the
 Windows 10 COM method layout, but do not replace an interactive test on each
@@ -180,6 +193,12 @@ The focused native hook test can also be run with `WARP_TEST_RETILE=1`:
 `cargo test --manifest-path desktop/src-tauri/Cargo.toml native_windows_retile_capture_and_release -- --ignored`.
 It captures all four retile chords in an owned edit window, checks that reserved
 Windows menus do not open, removes the hook and proves ordinary typing resumes.
+
+The animations for moved windows have their own test. It opens its windows on a
+separate Windows desktop that is never shown, so nothing appears on screen:
+`cargo test --manifest-path desktop/src-tauri/Cargo.toml flies_real_windows -- --ignored --nocapture`.
+It checks that each move lands exactly, stays within its time limit with the
+overlay on, and leaves no overlay behind.
 
 
 Latest Firefox receipt (2026-10-25):

@@ -1,9 +1,35 @@
 # Window Warp releases
 
 - **Windows:** Build an MSIX package for the Microsoft Store.
-- **Linux:** Build a Debian `.deb` package for official app releases.
-- **Browser extensions:** Firefox Add-ons is packaged for manual submission below. Chrome
+- **Linux:** Build and test distribution-specific KDE Plasma packages. Debian/Ubuntu
+  and the local Arch recipe have separate build paths; publish only combinations
+  that have passed their own installation and runtime checks.
+- **Browser extensions:** Firefox Add-ons updates are submitted automatically, as described below. Chrome
   Web Store distribution is pending.
+
+## GitHub release layout
+
+Group download links and compatibility details by platform in the release
+description. Put the distribution names underneath **KDE Plasma (Linux)**:
+
+```markdown
+## Windows
+- [Installer name](link): supported Windows versions and architecture.
+
+## KDE Plasma (Linux)
+- Debian / Ubuntu / Linux Mint: distribution version, architecture, Plasma
+  version and exact compatible KWin package; link to the tested package.
+- Arch Linux: distribution snapshot, architecture, Plasma version and exact
+  compatible KWin package; link to the tested package.
+- Other distributions: state when no tested package is available.
+
+## Browser extensions
+- Firefox and Chromium availability and setup.
+```
+
+Replace the examples with only the artifacts and environments actually tested.
+Linux Mint's usual Cinnamon desktop needs a separate integration; a Debian
+package built for Plasma does not establish Cinnamon support. See [BUILD.md](BUILD.md).
 
 ## Firefox Add-ons
 
@@ -12,24 +38,50 @@ own version in `desktop/browser-extension/firefox-manifest.json`. The Firefox
 distribution is MIT-licensed; its license notice is
 `desktop/browser-extension/FIREFOX-LICENSE`.
 
-Create a Mozilla Add-ons developer account and accept its agreements before
-uploading the ZIP through the developer dashboard. The first listing uses the
-MIT license, the Tabs category, and the approved `Privacy Policy.txt`.
+The [Window Warp Firefox add-on](https://addons.mozilla.org/en-US/firefox/addon/window-warp/)
+is published.
 
-For a stable GitHub release, `.github/workflows/firefox-addon.yml` checks out
-the release commit, runs the JavaScript checks and tests, assembles the Firefox
-extension, runs Mozilla's `web-ext lint`, and saves an unsigned ZIP as an Actions
-artifact for manual submission. It does not upload, sign, or submit the add-on.
-No Mozilla API credentials are required to build the ZIP or submit it manually.
-When extension files change, increase the version in **both** browser manifests
-so prepared development copies can update.
+`.github/workflows/firefox-addon.yml` runs the JavaScript checks and tests,
+assembles the Firefox extension, runs Mozilla's `web-ext lint`, keeps the ZIP as
+an Actions artifact, and submits the extension to the **listed** channel. It runs
+for each **stable** GitHub release, and from the Actions tab on `main` when the
+extension has to be public before the desktop release. Mozilla decides when an
+update becomes public; check the listing or the developer dashboard.
 
-Once Mozilla has assigned the public add-on URL, set
-`WINDOW_WARP_FIREFOX_ADDON_URL` to that exact URL when building the desktop app.
-The regular Settings screen then opens the listing and offers a pairing code.
-Without a listing URL, it keeps the temporary Firefox setup available instead.
-Quit any running copy before launching with `--developer-extensions` to expose
-the Firefox and Chromium development-install controls.
+The workflow uses the repository's
+[Actions secrets](https://github.com/Ryushe/window-warp/settings/secrets/actions)
+`AMO_JWT_ISSUER` and `AMO_JWT_SECRET`, from Mozilla's
+[API credentials page](https://addons.mozilla.org/en-US/developers/addon/api/key/).
+Never put their values in the repository or chat. Spaces and line breaks around a
+saved value are ignored.
+
+A version that is already submitted with the same source is skipped. The source
+fingerprint in the version's reviewer notes decides this, so keep it there. A
+version that exists with different source, or in another channel, fails: increase
+the version in **both** browser manifests whenever extension files change, which
+also lets prepared development copies update. The listing's description and
+privacy policy are left alone. Update the release notes for Firefox users in
+`desktop/browser-extension/firefox-amo-metadata.json`.
+
+The desktop app uses the published listing by default and offers a pairing code
+in Settings. `WINDOW_WARP_FIREFOX_ADDON_URL` can override the listing URL at
+build time. Quit any running copy before launching with `--developer-extensions`
+to expose the Firefox and Chromium development-install controls.
+
+The 0.1.9 desktop bridge requires the 0.1.9 Firefox extension. Before publishing
+the desktop update, submit the extension update and verify Mozilla has made it
+public. Version 0.1.8 and 0.1.9 cannot connect across the desktop/extension
+boundary in either direction, so coordinate the rollout and communicate that
+browser sync is unavailable while a user has mixed versions. Run the Firefox
+workflow from `main` only when the desktop release is ready to follow. To build
+the ZIP without submitting it, run the following from `desktop`, replacing the
+example path with a new directory that does not exist yet:
+
+```sh
+node scripts/firefox-release.mjs prepare /path/to/new/firefox-release
+npx --no-install web-ext lint --source-dir /path/to/new/firefox-release/extension --no-config-discovery
+npx --no-install web-ext build --source-dir /path/to/new/firefox-release/extension --artifacts-dir /path/to/new/firefox-release/artifacts --no-config-discovery
+```
 
 ## Windows MSIX
 
@@ -73,8 +125,8 @@ One-time account setup:
    `AZURE_AD_APPLICATION_SECRET`, and `SELLER_ID` to the corresponding tenant,
    application, secret value, and Partner Center seller IDs. Never put their
    values in the repository or chat. The client secret is shown only once.
-3. When the Firefox listing URL is known, set the repository Actions variable
-   `WINDOW_WARP_FIREFOX_ADDON_URL` to that URL for Store builds.
+3. Optionally set the repository Actions variable `WINDOW_WARP_FIREFOX_ADDON_URL`
+   to override the published Firefox listing URL for Store builds.
 4. After the workflow is integrated into the default branch, run **Publish
    Microsoft Store update** manually from the Actions tab. This manual run only
    verifies access and app identity; it does not create or change a submission.
@@ -136,3 +188,12 @@ target distribution before publishing.
 The package's visible `window-warp.desktop` matches the Wayland application
 ID and uses the uniquely named `com.windowwarp.desktop` icon. The generated
 legacy entry stays available but hidden from launchers to avoid duplicates.
+
+## Linux Arch package
+
+The local recipe in `desktop/packaging/arch/README.md` builds a pacman package
+against the installed KWin SDK. It includes a compatibility gate for KWin
+updates. Treat it as experimental until its build, installation, upgrade,
+restart, and native shortcut tests have passed for the exact target. It is not
+an AUR release. RPM packages and desktop backends other than KWin remain future
+work; do not list them as supported until built and tested.

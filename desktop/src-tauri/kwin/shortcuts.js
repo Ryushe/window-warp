@@ -24,7 +24,7 @@
                 var current = modern ? workspace.activeWindow : workspace.activeClient;
                 var target = current && !current.deleted ? {id:String(current.internalId), pid:Number(current.pid || 0)} : null;
                 var capturedAt = Date.now();
-                if (["toggle-pause", "open-editor", "open-workspaces", "update-workspace"].indexOf(binding.action) >= 0) {
+                if (["toggle-pause", "open-editor", "open-workspaces", "update-workspace", "sync-browser"].indexOf(binding.action) >= 0) {
                     callDBus(WARP_APP.service, "/Control", "com.windowwarp.Control", "Action", WARP_APP.token, binding.action);
                 } else {
                     var forward = function() {

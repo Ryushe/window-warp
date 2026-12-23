@@ -7,10 +7,10 @@
   a Windows explicit profile path or an owned lock proves a different directory, but an
   unavailable identity remains eligible; Chromium and terminal changes are
   not covered by that check. Do not assume unrelated windows can never move.
-- Browser-extension snapshots with missing profile identity can still be
-  matched from window titles and geometry. Test identical windows in multiple
-  profiles, including an unconfigured extension, and preserve saved URLs when
-  the source cannot be established.
+- Desktop capture and refresh paths can still infer a Chromium-family native
+  window from titles and geometry. Prove the source executable and profile
+  before using those matches to save or restore launch metadata, including
+  Chrome and Edge windows whose titles change during capture.
 - Validate the Store MSIX on clean Windows 10 and 11, including WebView2
   availability, actual sign-in startup, and upgrade. The existing Run entry
   uses the executable path, which may change between MSIX versions.
@@ -28,11 +28,38 @@
 
 - Give repeated copies of the same saved browser distinct stable workspace
   identities so live sync can identify each one without guessing. Until then,
-  use Sync elsewhere to choose the intended window for a one-time update.
+  use the workspace's sync button to choose the intended window for a one-time update.
+- Browser windows opened by the extension are linked by browser session and
+  window ID. Windows opened by a native workspace restore must be linked in the
+  extension before live sync; a restore that may reuse a browser clears same-kind
+  bindings conservatively. Find a safe way to retain unaffected bindings and
+  link native restores without relying on recyclable native IDs or geometry.
+- Saving Firefox tabs from the extension requires the user to select its
+  Firefox profile in Settings, and the desktop must verify an owned profile path.
+  Find a reliable way to identify that profile automatically, including Snap,
+  Flatpak and multiple installations with identical profile names.
 - Explore optional shared sync between a saved browser tab set and its copy in
   a workspace, so tab changes can update both. Decide how the two are linked,
   how conflicting edits are resolved, and how live updates and unlinking work
   before implementing it.
+
+## Workspace launcher and sync shortcuts
+
+- The 0.1.9 candidate includes the workspace popup, configurable favorites
+  radial, and separate and combined sync shortcuts. Verify physical Win-key
+  behavior on Windows and mixed scaling and activities on KDE before release.
+  Existing configurations can add the new sync actions in Shortcuts.
+
+## Firefox profile folder on Linux
+
+- Firefox 147 and later keep new Linux profiles in `~/.config/mozilla/firefox`
+  when `~/.mozilla` does not exist. `firefox::roots` does not search there yet, so
+  those profiles are missing from the profile list and from tab saving.
+
+## KDE quick popup size
+
+- The KDE popup now retains its requested size in a private KWin session on
+  Nebula. Verify on other Plasma versions, scaling settings, and window rules.
 
 ## Browser extension scale
 
@@ -85,8 +112,6 @@ workspace. Keep it silent or lightly captioned, and do not include private
 window titles.
 
 ## Radial picker styles and live preview
-
-Optional: a short warp animation when a window is pushed, pulled, or tiled.
 
 The radial picker should have more than one look, and the look should follow
 the theme that is on. Settings gets a radial style choice so the user can

@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = kwin
+Target = window-warp
+
+[Action]
+Description = Protecting the Window Warp KWin companion
+When = PreTransaction
+Exec = /usr/lib/window-warp/kwin-companion-manager prepare
+AbortOnFail

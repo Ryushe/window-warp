@@ -1,0 +1,99 @@
+# Local checkout build for KDE Plasma on Arch Linux. This is not an AUR recipe.
+pkgname=window-warp
+pkgver=0.1.9
+pkgrel=1
+pkgdesc='Window shortcuts and workspace restoration for KDE Plasma'
+arch=('x86_64')
+url='https://github.com/Ryushe/window-warp'
+license=('custom')
+
+# Record the SDK package version for the runtime compatibility gate.
+_kwin_package_version=$(pacman -Q kwin 2>/dev/null | awk '{print $2}')
+if [[ -z "$_kwin_package_version" ]]; then
+    printf '%s\n' 'Install KWin before building the Window Warp package.' >&2
+    return 1
+fi
+depends=('kwin' 'gcc-libs' 'glibc' 'gtk3' 'webkit2gtk-4.1'
+         'libayatana-appindicator' 'qt6-tools' 'sqlite' 'util-linux')
+# KWin 6.8's CMake package needs the Vulkan headers but Arch's kwin does not
+# depend on them.
+makedepends=('rust' 'cmake' 'ninja' 'extra-cmake-modules' 'pkgconf' 'vulkan-headers')
+install=window-warp.install
+source=()
+sha256sums=()
+
+ensure_kwin_sdk() {
+    local installed
+    installed=$(pacman -Q kwin 2>/dev/null | awk '{print $2}') || installed=
+    if [[ -z "$installed" || "$installed" != "$_kwin_package_version" ]]; then
+        printf '%s\n' 'KWin changed during the build. Rebuild Window Warp against the currently installed KWin.' >&2
+        return 1
+    fi
+}
+
+prepare() {
+    local source_root
+    source_root=$(realpath "$startdir/../../..")
+    if ! tr -d '\r' < "$source_root/desktop/src-tauri/Cargo.toml" | grep -Fqx "version = \"$pkgver\""; then
+        printf '%s\n' 'Update pkgver to match desktop/src-tauri/Cargo.toml.' >&2
+        return 1
+    fi
+    mkdir -p "$srcdir/project"
+    # Copy the current checkout, including unsaved work, without build outputs.
+    tar -C "$source_root" --exclude='desktop/src-tauri/target' \
+        --exclude='desktop/src-tauri/gen' -cf - \
+        desktop/src-tauri desktop/ui desktop/browser-extension desktop/kwin-companion |
+        tar -C "$srcdir/project" -xf -
+}
+
+build() {
+    local desktop="$srcdir/project/desktop" kwin_version
+    ensure_kwin_sdk
+    # Read the version from the package: containers and clean chroots can refuse
+    # to run kwin_wayland because of its file capability.
+    kwin_version=${_kwin_package_version#*:}
+    kwin_version=${kwin_version%-*}
+    if [[ ! "$kwin_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf 'Unrecognized KWin package version: %s\n' "$_kwin_package_version" >&2
+        return 1
+    fi
+    CARGO_TARGET_DIR="$srcdir/cargo-target" cargo build --locked --release --features tauri/custom-protocol \
+        --jobs "${CARGO_BUILD_JOBS:-2}" --manifest-path "$desktop/src-tauri/Cargo.toml"
+    ensure_kwin_sdk
+    cmake -S "$desktop/kwin-companion" -B "$srcdir/companion-build" -G Ninja \
+        -DWARP_KWIN_VERSION="$kwin_version" -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr
+    cmake --build "$srcdir/companion-build" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
+    ensure_kwin_sdk
+}
+
+check() {
+    local desktop="$srcdir/project/desktop"
+    mkdir -p "$srcdir/check-config" "$srcdir/check-data" "$srcdir/check-cache"
+    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+        XDG_CONFIG_HOME="$srcdir/check-config" XDG_DATA_HOME="$srcdir/check-data" \
+        XDG_CACHE_HOME="$srcdir/check-cache" CARGO_TARGET_DIR="$srcdir/cargo-target" \
+        cargo test --locked --release --features tauri/custom-protocol --jobs "${CARGO_BUILD_JOBS:-2}" \
+        --manifest-path "$desktop/src-tauri/Cargo.toml"
+}
+
+package() {
+    local desktop="$srcdir/project/desktop"
+    ensure_kwin_sdk
+    install -Dm755 "$srcdir/cargo-target/release/window-warp" "$pkgdir/usr/bin/window-warp"
+    install -Dm644 "$desktop/src-tauri/linux-app.desktop" "$pkgdir/usr/share/applications/window-warp.desktop"
+    install -Dm644 "$desktop/src-tauri/icons/icon.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/com.windowwarp.desktop.png"
+    DESTDIR="$pkgdir" cmake --install "$srcdir/companion-build"
+    local plugin="$pkgdir/usr/lib/qt6/plugins/kwin/plugins/windowwarp_companion.so"
+    install -Dm755 "$plugin" "$pkgdir/usr/lib/window-warp/kwin/windowwarp_companion.so"
+    rm -- "$plugin"
+    ln -s /run/window-warp/kwin-companion.so "$plugin"
+    printf '%s\n' "$_kwin_package_version" > "$pkgdir/usr/lib/window-warp/kwin/package-version"
+    install -Dm755 "$startdir/kwin-companion-manager" "$pkgdir/usr/lib/window-warp/kwin-companion-manager"
+    install -Dm644 "$startdir/50-window-warp-kwin-pre.hook" "$pkgdir/usr/share/libalpm/hooks/50-window-warp-kwin-pre.hook"
+    install -Dm644 "$startdir/90-window-warp-kwin-post.hook" "$pkgdir/usr/share/libalpm/hooks/90-window-warp-kwin-post.hook"
+    install -Dm644 "$startdir/window-warp-kwin-companion.service" "$pkgdir/usr/lib/systemd/system/window-warp-kwin-companion.service"
+    install -d "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+    ln -s ../window-warp-kwin-companion.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/window-warp-kwin-companion.service"
+    ensure_kwin_sdk
+}

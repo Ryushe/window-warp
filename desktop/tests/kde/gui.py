@@ -38,6 +38,19 @@ def kwin_loaded(name="window-warp-session"):
     return subprocess.check_output(["qdbus", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.isScriptLoaded", name], text=True).strip() == "true"
 
 
+def motion_loaded():
+    """The parts of the desktop animations KWin holds now. It has none on a
+    software renderer, unless KWIN_EFFECTS_FORCE_ANIMATIONS is set."""
+    effect = subprocess.check_output(["qdbus", "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.isEffectLoaded", "window-warp-motion"], text=True).strip() == "true"
+    return ["effect"] * effect + [name for name in ("window-warp-trail-session", "window-warp-portal-session") if kwin_loaded(name)]
+
+
+def kwin_grants_pointer():
+    """KWin 6.8 restricts fake input for sandboxed clients only; earlier versions need a desktop entry."""
+    version = subprocess.check_output(["kwin_wayland", "--version"], text=True).split()[1]
+    return tuple(int(part) for part in version.split(".")[:3]) >= (6, 7, 90)
+
+
 def wait_for_script_state(main, pause, timeout=5):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -332,15 +345,16 @@ def test_tray(driver, environment, log, report):
     record("native tray Open reopens the hidden editor without changing settings")
     invoke("set_enabled", {"enabled":True})
     assert kwin_loaded() and kwin_loaded("window-warp-pause-session")
+    proof["motion"] = motion_loaded()
     event("Quit")
     deadline = time.monotonic()+10
     while time.monotonic()<deadline:
         if not current_app() and not bus_call("NameHasOwner", "(s)", (owner,))[0]: break
         time.sleep(0.1)
     assert not current_app() and not bus_call("NameHasOwner", "(s)", (owner,))[0], "Tray Quit did not terminate the owned app gracefully"
-    remaining = [name for name in script_names if kwin_loaded(name)]
+    remaining = [name for name in script_names if kwin_loaded(name)] + motion_loaded()
     assert not remaining, f"Graceful tray exit left KWin scripts loaded before fixture cleanup: {remaining}"
-    record("native tray Quit exits the owned app and releases action, pause, control and gesture scripts before fixture cleanup")
+    record("native tray Quit exits the owned app and releases action, pause, control, gesture and animation scripts before fixture cleanup")
     report["tray"] = proof
 
 
@@ -691,7 +705,8 @@ def test_dbus_desktop_entry(environment, template, report):
 with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (output / "gui.log").open("w") as log:
     environment = os.environ.copy()
     environment.update({"TAURI_WEBVIEW_AUTOMATION": "true", "TAURI_AUTOMATION": "true", "GDK_BACKEND": "wayland", "XDG_CONFIG_HOME": temporary + "/config", "XDG_DATA_HOME": temporary + "/data", "XDG_CACHE_HOME": temporary + "/cache"})
-    if "--firefox-no-profile-args" in sys.argv:
+    private_home = "--firefox-no-profile-args" in sys.argv or "--browser-bridge-live" in sys.argv
+    if private_home:
         environment["HOME"] = temporary + "/home"
         Path(environment["HOME"]).mkdir()
     if "--desktop-entry" in sys.argv:
@@ -745,13 +760,17 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                 time.sleep(0.1)
         created = request("POST", "/session", {"capabilities": {"alwaysMatch": {"webkitgtk:browserOptions": {"binary": binary, "args": []}}}})
         session = created["sessionId"]
-        wait_for("return document.querySelectorAll('.binding').length === 21 && !document.querySelector('#toggle').disabled")
+        wait_for("return document.querySelectorAll('.binding').length === 23 && !document.querySelector('#toggle').disabled")
         # Exercise the actual input listeners, save command, native registration,
         # and pause command. Test-only settings are isolated from user settings.
-        evaluate("const keys=['F13','F14','F15','F16','F17','F18','F19','F20','F21','F22','F23','F24','A','B','D','E','G','H','I','M','N']; document.querySelectorAll('[data-field=shortcut]').forEach((input,i) => {input.value='Ctrl+Alt+Shift+'+keys[i]; input.dispatchEvent(new Event('input', {bubbles:true}));}); return true;")
+        evaluate("const keys=['F13','F14','F15','F16','F17','F18','F19','F20','F21','F22','F23','F24','A','B','D','E','G','H','I','M','N','U','V']; document.querySelectorAll('[data-field=shortcut]').forEach((input,i) => {input.value='Ctrl+Alt+Shift+'+keys[i]; input.dispatchEvent(new Event('input', {bubbles:true}));}); return true;")
         click("#save")
         wait_for("return document.querySelector('#message').textContent.startsWith('Saved.')")
-        assert kwin_loaded("window-warp-pause-session"), "Pause hook must be installed while paused"
+        # Shortcuts start active by default. Pause first, so the two toggles below
+        # each have one known starting state instead of racing the status text.
+        click("#toggle")
+        wait_for("return document.querySelector('#status').textContent.includes('Paused')")
+        wait_for_script_state(False, True)
         invoke_shortcut("toggle-pause")
         wait_for("return document.querySelector('#status').classList.contains('active')")
         invoke_shortcut("toggle-pause")
@@ -788,6 +807,8 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
         if not evaluate("return document.querySelector('.binding:nth-child(2)').classList.contains('is-open')"):
             click(".binding:nth-child(2) .binding-summary")
         wait_for("const row=document.querySelector('.binding:nth-child(2)'); const button=row.querySelector('.reassign'); return row.classList.contains('is-open') && !button.disabled && button.getClientRects().length > 0")
+        # A click while the card is still sliding open lands beside the button.
+        wait_for("return document.querySelector('.binding:nth-child(2)').getAnimations({subtree:true}).every(animation => animation.playState !== 'running')")
         evaluate("document.querySelector('.binding:nth-child(2) .reassign').scrollIntoView({block:'center'}); return true;")
         click(".binding:nth-child(2) .reassign")
         wait_for("return !document.querySelector('.binding:nth-child(2) .reassignment').hidden && !document.querySelector('.binding:nth-child(2) .confirm-reassignment').disabled")
@@ -1005,7 +1026,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
             invoke("save_workspaces", {"store": {"version": 1, "profiles": [captured, launched]}})
         click("#show-shortcuts")
         invoke("set_enabled", {"enabled": True})
-        invoke_shortcut("open-workspaces")
+        invoke("show_workspace_manager")
         wait_for("return !document.querySelector('#workspaces-page').hidden")
         before_update = invoke("get_workspaces")
         invoke_shortcut("update-workspace")
@@ -1020,7 +1041,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
         invoke_shortcut("toggle-pause")
         wait_for("return document.querySelector('#status').textContent.includes('Paused')")
         assert kwin_loaded("window-warp-pause-session") and not kwin_loaded()
-        report["checks"].extend(["pause shortcut resumes and pauses while retaining its registration", "editor shortcut captures the active owned app before taking focus", "workspace control shortcuts open browser and closest-match update draft"])
+        report["checks"].extend(["pause shortcut resumes and pauses while retaining its registration", "editor shortcut captures the active owned app before taking focus", "workspace manager and update shortcut open a closest-match review draft"])
         if "--hold" in sys.argv:
             from wayland_input import Input
             # App pulls deliberately select a matching window. Give this check
@@ -1091,7 +1112,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                 keys.release()
                 wait_for("return document.querySelector('#status').classList.contains('active')")
                 reset_window()
-                invoke_shortcut("open-workspaces")
+                invoke("show_workspace_manager")
                 wait_for("return !document.querySelector('#workspaces-page').hidden")
                 wait_window(lambda w:not w["active"],"editor takes focus before tap")
                 if "--pointer-denied" in sys.argv:
@@ -1123,9 +1144,14 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                         (output / "pointer-failure.json").write_text(json.dumps(diagnostic, indent=2))
                         raise AssertionError(f"{label}: {diagnostic}")
                 if "--pointer-denied" in sys.argv:
-                    wait_for("return !document.querySelector('#app-alert').hidden && document.querySelector('#app-alert-text').textContent.includes('pointer access')")
-                    assert read_pointer() == {"x":100,"y":100}
-                    report["checks"].append("KDE rejects undeclared pointer access, leaves cursor unchanged and shows the failure")
+                    if kwin_grants_pointer():
+                        wait_pointer({"x":round(area["x"]+area["width"]/2),"y":round(area["y"]+area["height"]/2)}, "undeclared app pull must center on main")
+                        assert evaluate("return document.querySelector('#app-alert').hidden"), "A granted pointer must not report a permission failure"
+                        report["checks"].append("KWin 6.8 grants ordinary apps pointer access without a declaration and app pull centers it")
+                    else:
+                        wait_for("return !document.querySelector('#app-alert').hidden && document.querySelector('#app-alert-text').textContent.includes('pointer access')")
+                        assert read_pointer() == {"x":100,"y":100}
+                        report["checks"].append("KDE rejects undeclared pointer access, leaves cursor unchanged and shows the failure")
                 if "--pointer" in sys.argv:
                     center = {"x":round(area["x"]+area["width"]/2),"y":round(area["y"]+area["height"]/2)}
                     wait_pointer(center, "App pull must center on main")
@@ -1208,7 +1234,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                     wait_window(lambda w:not w["maximizedHorizontal"] and not w["maximizedVertical"] and w["rect"] == initial,"saved floating geometry survives pause and mixed action sources")
                     report["checks"].append("native KDE pause/configuration reload preserve push history and maximize geometry across shortcut and workspace-control actions")
 
-                    invoke_shortcut("open-workspaces")
+                    invoke("show_workspace_manager")
                     wait_window(lambda w:not w["active"],"editor is previous focus before retention check")
                     chord(36); time.sleep(0.08); keys.release()
                     wait_window(lambda w:w["active"],"gesture app pull remembers previous editor focus")
@@ -1223,7 +1249,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                     destination = moved["workArea"]
                     left = dict(destination,width=destination["width"]//2)
                     right = dict(destination,x=destination["x"]+destination["width"]//2,width=destination["width"]-destination["width"]//2)
-                    invoke_shortcut("open-workspaces")
+                    invoke("show_workspace_manager")
                     wait_window(lambda w:not w["active"],"change focus after push")
                     press_retile(45)  # X
                     wait_window(lambda w:w["active"] and w["rect"] == left,"X tiles the last pushed window after focus changes")
@@ -1233,20 +1259,18 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                     report["checks"].append("native KDE X retiles the pushed window after focus changes and consumes the temporary keys once")
 
                     reset_window(); push_ready()
-                    press_retile(46,True)  # Existing Super+C binding is overridden for this push.
-                    wait_window(lambda w:w["rect"] == right,"Super+C retiles right instead of its usual binding")
+                    press_retile(46,True)  # Only plain X and C retile; Super+C keeps its own binding.
+                    wait_window(lambda w:w["rect"] == dict(destination,height=destination["height"]//2),"Super+C runs its usual binding after a push")
                     wait_retile(False)
-                    press_retile(46,True)
-                    wait_window(lambda w:w["rect"] == dict(destination,height=destination["height"]//2),"existing Super+C binding resumes after consumption")
-                    report["checks"].append("native KDE Super+C temporarily overrides an existing binding and restores its normal action")
+                    report["checks"].append("native KDE Super+C keeps its configured action while a retile is pending")
 
                     reset_window(); moved = push_ready()
                     keys.key(29,True); keys.key(45,True); keys.release()  # Ctrl+X is ordinary input.
                     assert owned()["rect"] == moved["rect"]
-                    press_retile(45,True)
-                    wait_window(lambda w:w["rect"] == left,"Super+X tiles left after an unrelated modified key")
+                    press_retile(45)
+                    wait_window(lambda w:w["rect"] == left,"X tiles left after an unrelated modified key")
                     wait_retile(False)
-                    report["checks"].append("native KDE Super+X tiles left and Ctrl+X does not consume a pending retile")
+                    report["checks"].append("native KDE X tiles left and Ctrl+X does not consume a pending retile")
 
                     reset_window(); moved = push_ready()
                     time.sleep(1.1)
@@ -1292,6 +1316,15 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                         report["checks"].append("native KDE releases consumed retile keys before a stalled window reply and ordinary typing resumes during the wait")
                     finally:
                         replace_control(control_source)
+                    # This swap bypasses the app's own acknowledged loader, so
+                    # wait until KWin answers through the original script again.
+                    for attempt in range(3):
+                        try:
+                            invoke("get_windows")
+                            break
+                        except RuntimeError:
+                            if attempt == 2:
+                                raise
 
                     reset_window(); moved = push_ready()
                     invoke("set_enabled", {"enabled":False})
@@ -1342,7 +1375,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                 invoke("save_config", {"config":config})
                 invoke("set_enabled", {"enabled":True})
                 reset_window()
-                invoke_shortcut("open-workspaces")
+                invoke("show_workspace_manager")
                 wait_window(lambda w:not w["active"],"editor takes focus before disabled hold")
                 chord(36)
                 time.sleep(0.8)
@@ -1593,6 +1626,9 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
             if no_profile_args:
                 other_profile.mkdir()
                 (other_profile / "user.js").write_text((browser_profile / "user.js").read_text())
+            if private_home:
+                # Saving from the extension accepts only a registered profile
+                # whose lock belongs to the chosen window's process.
                 registry = Path(environment["HOME"]) / ".mozilla/firefox"
                 registry.mkdir(parents=True)
                 (registry / "profiles.ini").write_text(
@@ -1634,31 +1670,51 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                     assert not any(arg.lower() in [b"--profile",b"-profile",b"-p"] or str(profile).encode() in arg for arg in argv), argv
                     receipt.append({"pid":process.pid,"profile":str(profile),"argv":[arg.decode() for arg in argv]})
                 (output / "firefox-no-profile-args.json").write_text(json.dumps(receipt, indent=2))
+            def read_sessions():
+                """Read this profile's saved windows, as the editor's Find saved windows button does."""
+                try:
+                    return invoke("firefox_sessions", {"profilePath": str(browser_profile)})
+                except RuntimeError as error:
+                    if "not written a readable session yet" not in str(error):
+                        raise
+                    return []
+
+            def saved_sessions(count):
+                sessions = [session for session in read_sessions()
+                    if len(session["tabs"]) == 2 and {tab["url"] for tab in session["tabs"]} == set(urls)
+                    and all(tab["title"].startswith("Warp ") for tab in session["tabs"])]
+                return sessions if len(sessions) == count else None
+
             browser_capture = None
             for _ in range(90):
                 draft = invoke("capture_workspace", {"name": "Firefox fixture"})["profile"]
                 draft["items"] = [item for item in draft["items"] if item["window"]["pid"] == browser_fixture.pid]
-                if len(draft["items"]) == 1:
-                    captured_browser = draft["items"][0].get("browser", {})
-                    tabs = captured_browser.get("tabs", [])
-                    if len(tabs) == 2 and all(tab["title"].startswith("Warp ") for tab in tabs):
-                        active_title = tabs[captured_browser["activeTab"] - 1]["title"]
-                        if active_title in draft["items"][0]["window"]["title"]:
-                            browser_capture = draft
-                            break
+                if len(draft["items"]) == 1 and (sessions := saved_sessions(1)):
+                    item, saved_session = draft["items"][0], sessions[0]
+                    if saved_session["tabs"][saved_session["activeTab"] - 1]["title"] in item["window"]["title"]:
+                        assert not (item.get("browser") or {}).get("tabs"), "Capture must not guess tabs from a window title"
+                        item["browser"] = saved_session
+                        item.pop("captureNote", None)
+                        browser_capture = draft
+                        break
                 if browser_fixture.poll() is not None:
                     raise AssertionError("Owned Firefox process exited before capture")
                 time.sleep(0.5)
-            assert browser_capture, {"error": "Firefox session tabs were not captured", "ownedCapture": draft["items"]}
+            assert browser_capture, {"error": "Firefox session tabs were not available", "ownedCapture": draft["items"]}
             browser = browser_capture["items"][0]["browser"]
             assert browser["profilePath"] == str(browser_profile)
             assert {tab["url"] for tab in browser["tabs"]} == set(urls)
             assert browser["tabs"][browser["activeTab"] - 1]["title"] in browser_capture["items"][0]["window"]["title"]
             if no_profile_args:
                 report["checks"].append("live profile-lock ownership captures the correct Firefox session despite concurrent identical titles and no profile arguments")
-            invoke("save_workspaces", {"store": {"version": 1, "profiles": [browser_capture]}})
+            # A window title cannot prove which tabs are open, so saved tabs open a
+            # new window. Without saved tabs, the profile's own window is reused.
+            profile_only = json.loads(json.dumps(browser_capture))
+            profile_only["items"][0]["browser"].update(tabs=[], activeTab=1)
+            invoke("save_workspaces", {"store": {"version": 1, "profiles": [profile_only]}})
             result = invoke("restore_workspace", {"id": browser_capture["id"]})
             assert result[0]["restored"] and not result[0]["launched"], result
+            invoke("save_workspaces", {"store": {"version": 1, "profiles": [browser_capture]}})
             if "--browser-bridge-live" in sys.argv:
                 # Use the real Firefox window and native KWin inventory, with a
                 # synthetic extension client so the test owns every tab URL.
@@ -1667,14 +1723,19 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                 duplicate["name"] = "Other saved workspace"
                 invoke("save_workspaces", {"store":{"version":1,"profiles":[browser_capture,duplicate]}})
                 bridge = invoke("set_bridge_enabled", {"enabled":True})
-                bridge_port, token = bridge["pairingCode"].split(":", 1)
 
                 def bridge_request(action, **options):
-                    body = {"token":token, "action":action, "browser":"firefox", "clientId":"kde-owned-live", **options}
-                    req = urllib.request.Request(f"http://127.0.0.1:{bridge_port}/bridge", data=json.dumps(body).encode(),
-                        headers={"Content-Type":"text/plain", "Origin":"moz-extension://warp-fixture"}, method="POST")
-                    with urllib.request.urlopen(req, timeout=15) as response:
-                        return json.load(response)
+                    body = {"action":action, "browser":"firefox", "clientId":"kde-owned-live", "sessionId":"kde-owned-session", **options}
+                    client = Path(__file__).resolve().parent.parent / "bridge-fixture.mjs"
+                    # The Node fixture uses WebCrypto and receives this disposable
+                    # pairing code on stdin, not in process arguments.
+                    result = subprocess.run(["node", str(client)], input=json.dumps({
+                        "pairingCode":bridge["pairingCode"], "payload":body,
+                        "origin":"moz-extension://warp-fixture"
+                    }), text=True, capture_output=True, timeout=20)
+                    if result.returncode:
+                        raise RuntimeError(f"Encrypted bridge fixture failed: {result.stderr.strip()}")
+                    return json.loads(result.stdout)
 
                 try:
                     was_enabled = invoke("get_status")["enabled"]
@@ -1694,21 +1755,34 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                     shared = {"id":1, "title":browser["tabs"][browser["activeTab"]-1]["title"],
                         "x":rect["x"], "y":rect["y"], "width":rect["width"], "height":rect["height"],
                         "activeTab":browser["activeTab"], "tabs":tabs}
-                    result = bridge_request("snapshot", live=True, profilePath=str(browser_profile), windows=[shared])
-                    assert result.get("received") is True, result
+                    owned = dict(profilePath=str(browser_profile))
+                    unlinked = bridge_request("snapshot", live=True, windows=[shared], **owned)
+                    assert unlinked.get("received") is True, unlinked
+                    assert all(len(profile["items"][0]["browser"]["tabs"]) == 2 for profile in invoke("get_workspaces")["profiles"]), "An unlinked window must not change a workspace"
+                    choice = next(w for w in bridge_request("status")["workspaces"] if w["id"] == browser_capture["id"])["items"][0]
+                    linked = bridge_request("link-current", workspaceId=browser_capture["id"], itemIndex=choice["index"], windowId=1,
+                        expectedRevision=choice["revision"], windows=[dict(shared, title="", activeTab=0, tabs=[])], **owned)
+                    assert linked.get("linked") is True, linked
+                    result = bridge_request("snapshot", live=True, windows=[shared], **owned)
+                    assert result.get("received") is True and result.get("destinations"), result
                     updated = invoke("get_workspaces")["profiles"]
                     assert len(updated[0]["items"][0]["browser"]["tabs"]) == 3
                     assert len(updated[1]["items"][0]["browser"]["tabs"]) == 2, "Another workspace must not change"
-                    assert bridge_request("snapshot", live=True, profilePath=str(browser_profile), windows=[]).get("received") is True
+                    assert bridge_request("snapshot", live=True, windows=[], **owned).get("received") is True
                     assert len(invoke("get_workspaces")["profiles"][0]["items"][0]["browser"]["tabs"]) == 3, "Closing a browser must keep its last saved tabs"
                     assert bridge_request("set-live", live=False).get("live") is False
-                    assert bridge_request("snapshot", live=True, profilePath=str(browser_profile), windows=[shared]).get("error")
-                    report["checks"].append("KDE live bridge saves only the owning Firefox workspace and preserves tabs on close (synthetic extension snapshots)")
-                    saved_browser = bridge_request("save-browser", name="Owned Firefox tabs", windowId=1,
-                        profilePath=str(browser_profile), windows=[shared])
+                    assert bridge_request("snapshot", live=True, windows=[shared], **owned).get("error")
+                    report["checks"].append("KDE live bridge saves only the linked Firefox workspace and preserves tabs on close (synthetic extension snapshots)")
+                    # The user confirms which desktop window owns the tabs before saving.
+                    candidates = bridge_request("capture-candidates", windowId=1, windows=[dict(shared, title="", activeTab=0, tabs=[])])
+                    chosen = next(c for c in candidates["candidates"] if c["id"] == native_window["id"])
+                    unconfirmed = bridge_request("save-browser", name="Owned Firefox tabs", windowId=1, windows=[shared], **owned)
+                    assert unconfirmed.get("error"), unconfirmed
+                    saved_browser = bridge_request("save-browser", name="Owned Firefox tabs", windowId=1, windows=[shared],
+                        nativeWindow={key:chosen[key] for key in ["id","pid","revision"]}, **owned)
                     assert saved_browser.get("saved") is True, saved_browser
                     click("#show-workspaces")
-                    wait_for("return document.querySelector('.saved-browser-card h3')?.textContent === 'Owned Firefox tabs'")
+                    wait_for("return document.querySelector('.saved-browser-description')?.textContent.includes('Owned Firefox tabs')")
                     click(".saved-browser-card [data-action=add]")
                     wait_for("return !document.querySelector('.saved-browser-popover').hidden && document.querySelectorAll('.saved-browser-popover button').length === 2")
                     click(".saved-browser-popover button:nth-of-type(2)")
@@ -1754,28 +1828,25 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
             result = invoke("restore_workspace", {"id": browser_capture["id"]})
             assert result[0]["restored"] and result[0]["launched"], result
             restored = []
+            # Warp opens saved tabs in their saved order. Without the extension it
+            # cannot select the saved active tab, so only the order is checked.
+            expected_urls = [tab["url"] for tab in browser["tabs"]]
             observations = []
-            expected_active_url = browser["tabs"][browser["activeTab"] - 1]["url"]
             for _ in range(90):
                 draft = invoke("capture_workspace", {"name": "Check browser restore"})["profile"]
-                restored = [item for item in draft["items"] if item["window"]["pid"] == browser_fixture.pid and item["window"]["id"] != browser_capture["items"][0]["window"]["id"]]
-                observation = [{"id": item["window"]["id"], "title": item["window"]["title"], "browser": item.get("browser"), "note": item.get("captureNote", "")} for item in restored]
+                restored = [item["window"] for item in draft["items"] if item["window"]["pid"] == browser_fixture.pid and item["window"]["id"] != browser_capture["items"][0]["window"]["id"]]
+                opened = read_sessions()
+                observation = {"windows": [window["title"] for window in restored], "sessions": [[tab["url"] for tab in session["tabs"]] for session in opened]}
                 if not observations or observations[-1] != observation:
                     observations.append(observation)
                     observations = observations[-10:]
-                if len(restored) == 1:
-                    captured_browser = restored[0].get("browser", {})
-                    tabs = captured_browser.get("tabs", [])
-                    active = captured_browser.get("activeTab", 1) - 1
-                    if len(tabs) == 2 and {tab["url"] for tab in tabs} == set(urls) and 0 <= active < len(tabs) and tabs[active]["url"] == expected_active_url:
-                        break
+                if len(restored) == 1 and observation["sessions"].count(expected_urls) == 2:
+                    break
                 time.sleep(0.5)
-            (output / "firefox-restore-observations.json").write_text(json.dumps({"expectedUrls": urls, "expectedActiveUrl": expected_active_url, "observations": observations}, indent=2))
+            (output / "firefox-restore-observations.json").write_text(json.dumps({"expectedUrls": expected_urls, "observations": observations}, indent=2))
             assert len(restored) == 1, "Profile launch did not create exactly one new browser window"
-            restored_browser = restored[0]["browser"]
-            assert {tab["url"] for tab in restored_browser["tabs"]} == set(urls), observations
-            assert restored_browser["tabs"][restored_browser["activeTab"] - 1]["url"] == expected_active_url, observations
-            report["checks"].extend(["real Firefox compressed session/profile/tab capture", "reuse existing Firefox profile window", "new Firefox window restores both URLs and selected tab"])
+            assert observations[-1]["sessions"].count(expected_urls) == 2, observations
+            report["checks"].extend(["real Firefox compressed session/profile/tab capture", "reuse existing Firefox profile window", "new Firefox window restores both URLs in their saved order"])
             # A second profile with identical titles must not be borrowed.
             if not no_profile_args:
                 other_profile.mkdir()
@@ -1790,6 +1861,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
             assert len(other_windows) == 1, "Second owned Firefox profile did not open"
             other_geometry = other_windows[0]["rect"]
             browser_capture["items"][0]["launch"]["newWindow"] = False
+            browser_capture["items"][0]["browser"].update(tabs=[], activeTab=1)
             browser_capture["items"][0]["window"].update({"maximizedHorizontal": False, "maximizedVertical": False, "fullscreen": False})
             source_area = browser_capture["items"][0]["window"]["workArea"]
             browser_capture["items"][0]["window"]["rect"].update({"x": source_area["x"] + 150, "y": source_area["y"] + 100, "width": 700, "height": 500})
@@ -1812,7 +1884,9 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
             report["checks"].append("identical titles in another Firefox profile do not steal the restore")
             if no_profile_args:
                 report["checks"].append("no-argv Firefox profile ownership rejects a concurrent same-title window even with a stale saved window id")
-                browser_capture["items"][0]["window"]["id"] = next(w["id"] for w in after if w["pid"] == browser_fixture.pid and w["rect"] == browser_capture["items"][0]["window"]["rect"])
+            # Two windows now share this profile; keep testing the one just reused.
+            reused = next(w for w in after if w["pid"] == browser_fixture.pid and w["rect"] == browser_capture["items"][0]["window"]["rect"])
+            browser_capture["items"][0]["window"].update(id=reused["id"], title=reused["title"])
             if "--firefox-tiles" in sys.argv:
                 from wayland_input import Input
                 saved_config = invoke("get_config")
@@ -2061,6 +2135,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
             click("#show-workspaces")
             wait_for("return document.querySelectorAll('#workspace-list article').length === 1")
             click('#workspace-list article [data-action="edit"]')
+            wait_for("return !!document.querySelector('.workspace-window-options')")
             evaluate("document.querySelector('.workspace-window-options').open=true; document.querySelector('.browser-settings').scrollIntoView(); return true;")
             assert evaluate("return document.querySelector('[data-browser=profilePath]').value") == str(browser_profile)
             screenshot = request("GET", f"/session/{session}/screenshot")
@@ -2132,6 +2207,8 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
             wait_for("return !document.querySelector('#import-files').disabled")
             if not evaluate("return document.querySelector('#workspace-editor').hidden"):
                 click("#discard-workspace")
+            click("#show-settings")  # The import review is part of Settings.
+            wait_for("return !document.querySelector('#settings-page').hidden")
             before_config = invoke("get_config")
             before_store = invoke("get_workspaces")
             app_ini = "[Meta]\ncount=1\n[App1]\nlabel=Imported Windows app\nhotkey=#x\nmatch=Research ahk_class WindowsClass ahk_exe app.exe"
@@ -2140,7 +2217,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
             evaluate("const transfer=new DataTransfer();" + "".join(
                 f"transfer.items.add(new File([Uint8Array.from(atob({json.dumps(data)}),c=>c.charCodeAt(0))], 'fixture-{index}.ini'));"
                 for index, data in enumerate(encoded)
-            ) + "const input=document.querySelector('#import-files');input.files=transfer.files;document.querySelector('#legacy-import').open=true;input.dispatchEvent(new Event('change'));return true;")
+            ) + "const input=document.querySelector('#import-files');input.files=transfer.files;document.querySelector('#legacy-import').closest('details').open=true;input.dispatchEvent(new Event('change'));return true;")
             wait_for("return document.querySelectorAll('#import-results article').length===2 && !document.querySelector('#apply-import').disabled")
             assert invoke("get_config") == before_config
             assert invoke("get_workspaces") == before_store
@@ -2160,6 +2237,7 @@ with tempfile.TemporaryDirectory(prefix="window-warp-gui-") as temporary, (outpu
                 assert "cannot be enabled on KDE" in str(error), error
             assert not invoke("get_config")["bindings"][-1]["enabled"]
             report["checks"].append("native WebKit UTF-16 import preserves Windows app identity as a disabled Linux review draft until explicit Save")
+            click("#show-settings")  # Adding the shortcuts returned to their page.
             click("#import-results article:last-child button")
             wait_for("return !document.querySelector('#workspace-editor').hidden")
             assert invoke("get_workspaces") == before_store

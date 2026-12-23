@@ -198,8 +198,11 @@ pub fn apply_saved_browser(
         }
     }
     updated.validate()?;
+    let has_tabs = !updated.tabs.is_empty();
     item.browser = Some(updated);
-    item.capture_note.clear();
+    if has_tabs {
+        clear_browser_capture_note(item);
+    }
     Ok(())
 }
 
@@ -372,24 +375,19 @@ fn save_store(app: &AppHandle, filename: &str, store: &WorkspaceStore) -> Result
     fs::rename(temporary, directory.join(filename)).map_err(|e| e.to_string())
 }
 
-pub(crate) fn enrich_capture(app: &AppHandle, profile: &mut Workspace) -> Result<(), String> {
-    let bridge = app.state::<crate::browser_bridge::Bridge>();
-    let needs_browser = crate::browser_bridge::has_browser(&profile.items);
-    let snapshots = std::thread::scope(|scope| {
-        let snapshots = scope.spawn(|| {
-            if needs_browser {
-                bridge.capture_snapshots()
-            } else {
-                crate::browser_bridge::CapturedSnapshots::default()
-            }
-        });
-        crate::firefox::enrich(&mut profile.items);
-        crate::terminal::enrich(&mut profile.items);
-        snapshots
-            .join()
-            .map_err(|_| "Could not capture browser tabs.".to_string())
-    })?;
-    snapshots.enrich(&mut profile.items);
+pub(crate) fn enrich_capture(_app: &AppHandle, profile: &mut Workspace) -> Result<(), String> {
+    // Native window titles cannot prove which extension window or saved
+    // Firefox session owns the tabs. Keep existing data and let the user
+    // explicitly link a browser or choose a saved session in the editor.
+    for item in &mut profile.items {
+        if item.browser.is_none()
+            && crate::browser_bridge::has_browser(std::slice::from_ref(item))
+            && item.capture_note.is_empty()
+        {
+            item.capture_note = BROWSER_CAPTURE_NOTE.into();
+        }
+    }
+    crate::terminal::enrich(&mut profile.items);
     Ok(())
 }
 
@@ -466,6 +464,24 @@ pub fn prepare_import(profile: Workspace) -> Result<Workspace, String> {
     Ok(profile)
 }
 
+pub(crate) const BROWSER_CAPTURE_NOTE: &str = "Enable browser tab restore and choose its profile or default, then save this workspace. Choose it as the current sync destination in the extension to add its tabs. Firefox users can instead choose a saved window here.";
+
+pub(crate) fn clear_browser_capture_note(item: &mut WorkspaceItem) -> bool {
+    for prefix in [
+        BROWSER_CAPTURE_NOTE,
+        "Firefox tabs could not be matched unambiguously. Review the profile and enter tabs manually.",
+        "Firefox tabs could not be matched unambiguously.",
+    ] {
+        if let Some(rest) = item.capture_note.strip_prefix(prefix) {
+            if rest.is_empty() || rest.starts_with(' ') {
+                item.capture_note = rest.trim_start().to_string();
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreResult {
@@ -477,6 +493,27 @@ pub struct RestoreResult {
     pub warning: Option<String>,
     #[serde(skip)]
     pub target: Option<(String, u32)>,
+}
+
+// WebExtension window IDs cannot currently be verified against native window
+// handles. Do not send a focus command based on a title or inventory guess.
+pub fn browser_selections_needing_review(
+    profile: &Workspace,
+    results: &[RestoreResult],
+) -> Vec<usize> {
+    profile
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            (results.get(index).is_some_and(|result| result.restored)
+                && item
+                    .browser
+                    .as_ref()
+                    .is_some_and(|browser| browser.tabs.len() > 1))
+            .then_some(index)
+        })
+        .collect()
 }
 
 pub fn launch(spec: &LaunchSpec) -> Result<(), String> {
@@ -545,7 +582,7 @@ pub fn restore(
         .any(|i| i.terminal.is_some())
         .then(crate::terminal::Capture::new);
     let mut results = Vec::new();
-    let mut focus_profiles_requested = false;
+    let opening = crate::motion::Opening::start(app, profile);
     for (index, item) in profile.items.iter().enumerate() {
         if cancelled.load(Ordering::Relaxed) {
             break;
@@ -589,110 +626,9 @@ pub fn restore(
                     !crate::firefox::is_firefox(w) || browser_matcher.matches_new_window(w, browser)
                 });
                 if !item.launch.new_window && !browser.tabs.is_empty() {
-                    // Enrich the complete set at once so session windows cannot be
-                    // independently assigned to multiple native windows.
-                    let candidates: Vec<_> = windows
-                        .iter()
-                        .filter(|window| {
-                            find_match(&item.window, std::slice::from_ref(window), &used).is_some()
-                        })
-                        .cloned()
-                        .collect();
-                    let mut observed = capture(candidates, String::new());
-                    crate::firefox::enrich(&mut observed.items);
-                    app.state::<crate::browser_bridge::Bridge>()
-                        .enrich(&mut observed.items);
-                    let mut matches = HashSet::new();
-                    let mut unknown = HashSet::new();
-                    let mut original_differs = false;
-                    for window in &windows {
-                        if find_match(&item.window, std::slice::from_ref(window), &used).is_none() {
-                            continue;
-                        }
-                        let mut actual = observed
-                            .items
-                            .iter()
-                            .find(|candidate| {
-                                candidate.window.id == window.id
-                                    && candidate.window.pid == window.pid
-                            })
-                            .filter(|candidate| candidate.capture_note.is_empty())
-                            .and_then(|candidate| candidate.browser.clone())
-                            .filter(|candidate| {
-                                candidate.kind == browser.kind && !candidate.tabs.is_empty()
-                            });
-                        if actual.is_none() {
-                            // Other desktop windows can make a session ambiguous.
-                            // Retry this window alone; Firefox's matcher still
-                            // rejects ambiguous saved sessions for that window.
-                            let mut single = capture(vec![window.clone()], String::new());
-                            crate::firefox::enrich(&mut single.items);
-                            app.state::<crate::browser_bridge::Bridge>()
-                                .enrich(&mut single.items);
-                            actual = single
-                                .items
-                                .into_iter()
-                                .next()
-                                .filter(|candidate| candidate.capture_note.is_empty())
-                                .and_then(|candidate| candidate.browser)
-                                .filter(|candidate| {
-                                    candidate.kind == browser.kind && !candidate.tabs.is_empty()
-                                });
-                        }
-                        match actual.as_ref() {
-                            Some(actual)
-                                if (!browser.profile_path.is_empty()
-                                    && !actual.profile_path.is_empty()
-                                    && !crate::browser_bridge::same_path(
-                                        &browser.profile_path,
-                                        &actual.profile_path,
-                                    ))
-                                    || (browser.profile_path.is_empty()
-                                        && !browser.profile_name.is_empty()
-                                        && !actual.profile_name.is_empty()
-                                        && browser.profile_name != actual.profile_name) =>
-                            {
-                                if window.id == item.window.id && window.pid == item.window.pid {
-                                    original_differs = true;
-                                }
-                            }
-                            Some(actual) if same_browser_urls(actual, browser) => {
-                                matches.insert(window.id.clone());
-                            }
-                            Some(_) => {
-                                if window.id == item.window.id && window.pid == item.window.pid {
-                                    original_differs = true;
-                                }
-                            }
-                            None => {
-                                // Do not reuse an unrelated, unidentifiable
-                                // profile merely because it runs Firefox.
-                                let same_window =
-                                    window.id == item.window.id && window.pid == item.window.pid;
-                                if same_window
-                                    || (browser.profile_path.is_empty()
-                                        && browser.profile_name.is_empty())
-                                    || browser_matcher.profile_match(window, browser) == Some(true)
-                                {
-                                    unknown.insert(window.id.clone());
-                                }
-                            }
-                        }
-                    }
-                    // A verified change in the original window must not be
-                    // hidden by unrelated, unidentifiable Firefox windows.
-                    if original_differs {
-                        unknown.clear();
-                    }
-                    let eligible = if !matches.is_empty() {
-                        &matches
-                    } else {
-                        &unknown
-                    };
-                    if matches.is_empty() && !unknown.is_empty() {
-                        warning = Some("An existing Firefox window was reused, but its current tabs could not be verified. Install the optional browser extension for live tab matching.".to_string());
-                    }
-                    windows.retain(|w| eligible.contains(&w.id));
+                    // An inferred title or recovered session cannot prove the
+                    // current URLs. Open the saved tabs in a new window.
+                    windows.retain(|window| !crate::firefox::is_firefox(window));
                 }
             }
             let existing = if known.is_some() {
@@ -704,45 +640,10 @@ pub fn restore(
             };
             let target = if let Some(window) = existing {
                 if let Some(browser) = &item.browser {
-                    if browser.kind == crate::firefox::BrowserKind::Chromium
-                        && (!browser.tabs.is_empty() || !browser.profile_path.is_empty())
-                    {
-                        let mut observed = capture(vec![window.clone()], String::new());
-                        crate::firefox::enrich(&mut observed.items);
-                        app.state::<crate::browser_bridge::Bridge>()
-                            .enrich(&mut observed.items);
-                        let actual = observed
-                            .items
-                            .first()
-                            .filter(|candidate| candidate.capture_note.is_empty())
-                            .and_then(|candidate| candidate.browser.as_ref());
-                        if browser.kind == crate::firefox::BrowserKind::Chromium
-                            && !browser.profile_path.is_empty()
-                            && !actual.is_some_and(|current| {
-                                current.kind == browser.kind
-                                    && !current.profile_path.is_empty()
-                                    && crate::browser_bridge::same_path(
-                                        &current.profile_path,
-                                        &browser.profile_path,
-                                    )
-                            })
-                        {
-                            warning = Some("An existing browser window was reused, but its profile could not be verified.".into());
-                        }
-                        let matches = actual.is_some_and(|current| {
-                            current.kind == browser.kind && same_browser_tabs(current, browser)
-                        });
-                        if !browser.tabs.is_empty() && !matches {
-                            let message = if browser.kind == crate::firefox::BrowserKind::Firefox {
-                                "The existing Firefox window was reused; its tabs were not changed. Review its saved URLs."
-                            } else {
-                                "The existing browser window was reused; its tabs were not changed. Review its saved URLs."
-                            };
-                            warning = Some(match warning {
-                                Some(ref prior) => format!("{prior} {message}"),
-                                None => message.into(),
-                            });
-                        }
+                    if !browser.tabs.is_empty() {
+                        warning = Some("An existing browser window was reused; its current tabs were not verified or changed. Review the saved URLs.".into());
+                    } else if !browser.profile_path.is_empty() {
+                        warning = Some("An existing browser window was reused, but its profile was not verified.".into());
                     }
                 }
                 window
@@ -753,20 +654,9 @@ pub fn restore(
                     .map(|w| w.id.clone())
                     .collect();
                 let commands = if let Some(browser) = &item.browser {
-                    let bridge = app.state::<crate::browser_bridge::Bridge>();
-                    let mut preserve_order = bridge.supports_tab_focus(browser);
-                    if !preserve_order
-                        && !focus_profiles_requested
-                        && browser.tabs.len() > 1
-                        && !browser.profile_path.is_empty()
-                    {
-                        focus_profiles_requested = bridge.refresh_focus_profiles(cancelled);
-                        preserve_order = bridge.supports_tab_focus(browser);
-                    }
-                    if cancelled.load(Ordering::Relaxed) {
-                        return Err("Workspace restore canceled.".into());
-                    }
-                    browser.launch_commands(&item.launch, preserve_order)?
+                    // Keep the saved order. The selected tab cannot be
+                    // confirmed until the extension window can be identified.
+                    browser.launch_commands(&browser_launch(item)?, true)?
                 } else if let Some(terminal) = &item.terminal {
                     vec![terminal.launch_command(&item.launch)?]
                 } else {
@@ -831,6 +721,7 @@ pub fn restore(
             target_identity = Some((target.id, target.pid));
             Ok(())
         })();
+        opening.item(index, result.is_ok());
         results.push(RestoreResult {
             label: item.label.clone(),
             restored: result.is_ok(),
@@ -841,6 +732,19 @@ pub fn restore(
         });
     }
     Ok(results)
+}
+
+/// Saved tabs need the browser's own executable. Capture records the desktop
+/// entry or packaged app instead when the browser has one.
+fn browser_launch(item: &WorkspaceItem) -> Result<LaunchSpec, String> {
+    if item.launch.kind == LaunchKind::Executable {
+        return Ok(item.launch.clone());
+    }
+    let mut item = item.clone();
+    // The captured process may be gone and its ID reused.
+    item.window.pid = 0;
+    crate::browser_bridge::configure_captured_browser_launch(&mut item)?;
+    Ok(item.launch)
 }
 
 fn check_restore_desktop(app: &AppHandle, expected: Option<&str>) -> Result<(), String> {
@@ -951,6 +855,41 @@ mod tests {
         current.tabs.pop();
         assert!(!same_browser_urls(&current, &saved));
     }
+    #[test]
+    fn saved_tabs_reopen_from_a_captured_desktop_entry_or_packaged_app() {
+        let program = std::env::current_exe().unwrap();
+        let program = program.to_string_lossy();
+        let mut captured = window("browser", "Example");
+        captured.path = program.to_string();
+        let mut saved = capture(vec![captured], "Browser".into()).items.remove(0);
+        saved.launch.new_window = true;
+        let browser = crate::firefox::Browser {
+            tabs: vec![crate::firefox::Tab {
+                url: "https://example.test/".into(),
+                title: String::new(),
+            }],
+            active_tab: 1,
+            ..Default::default()
+        };
+        for kind in [
+            LaunchKind::Executable,
+            LaunchKind::DesktopEntry,
+            LaunchKind::PackagedApp,
+        ] {
+            if kind != LaunchKind::Executable {
+                saved.launch.program = "browser.desktop".into();
+            }
+            saved.launch.kind = kind;
+            let launch = browser_launch(&saved).unwrap();
+            assert_eq!(launch.kind, LaunchKind::Executable);
+            assert_eq!(launch.program, program);
+            assert!(launch.new_window);
+            assert!(browser.launch_commands(&launch, true).is_ok());
+        }
+        // A sandboxed browser's path does not exist on the host.
+        saved.window.path = "/app/lib/firefox/firefox".into();
+        assert!(browser_launch(&saved).is_err());
+    }
     fn window(id: &str, title: &str) -> WindowInfo {
         WindowInfo {
             id: id.into(),
@@ -1009,6 +948,40 @@ mod tests {
             ..Default::default()
         });
         item
+    }
+
+    #[test]
+    fn successful_multitab_browser_restores_request_selection_review() {
+        use crate::firefox::BrowserKind;
+        let mut profile = capture(vec![], "Review".into());
+        profile.items = vec![
+            saved_browser_item(
+                "firefox",
+                BrowserKind::Firefox,
+                &["https://one.test/", "https://two.test/"],
+            ),
+            saved_browser_item(
+                "failed",
+                BrowserKind::Chromium,
+                &["https://one.test/", "https://two.test/"],
+            ),
+            saved_browser_item("single", BrowserKind::Chromium, &["https://one.test/"]),
+        ];
+        let result = |restored| RestoreResult {
+            label: String::new(),
+            restored,
+            launched: true,
+            error: None,
+            warning: None,
+            target: None,
+        };
+        assert_eq!(
+            browser_selections_needing_review(
+                &profile,
+                &[result(true), result(false), result(true)]
+            ),
+            vec![0]
+        );
     }
 
     #[test]
@@ -1148,6 +1121,7 @@ mod tests {
             ],
         );
         target.browser.as_mut().unwrap().active_tab = 3;
+        target.capture_note = format!("{BROWSER_CAPTURE_NOTE} Review the launch command.");
         let mut workspace = capture(vec![], "Fixture".into());
         workspace.items.push(target.clone());
         apply_saved_browser(
@@ -1179,6 +1153,10 @@ mod tests {
             "the existing selected tab stays selected"
         );
         assert_eq!(browser.profile_path, "target-profile");
+        assert_eq!(
+            workspace.items[0].capture_note,
+            "Review the launch command."
+        );
     }
 
     #[test]

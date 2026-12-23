@@ -1,0 +1,100 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Window Warp desktop textures</title>
+<!-- Draws the pictures KWin turns and stretches on the desktop: a portal seen
+     from straight above, in layers, and the light behind a window. They were
+     saved from this page: open it with a browser that allows local scripts and
+     save each picture under its own name. Not shipped with the app. -->
+<script src="../../../ui/warp-draw.js"></script>
+<script>
+const { TAU, mix, noise, blend, css, palette } = window.WarpDraw, colors = palette();
+function picture(name, w, h, paint) {
+    const canvas = document.createElement("canvas"); canvas.width = w; canvas.height = h; canvas.id = name;
+    paint(canvas.getContext("2d")); document.body.append(name, canvas);
+}
+function wander(a, salt) { return 1 + .03 * (.5 * Math.sin(a * 2 + salt) + .34 * Math.sin(a * 5 - salt) + .26 * Math.sin(a * 9 + salt)); }
+// Every portal layer has the portal's rim at 0.55 of the half-width.
+const SIZE = 512, R = SIZE / 2 * .55;
+function layer(name, paint) { picture(name, SIZE, SIZE, (ctx) => { ctx.translate(SIZE / 2, SIZE / 2); paint(ctx); }); }
+document.addEventListener("DOMContentLoaded", () => {
+    layer("hole", (ctx) => {
+        const halo = ctx.createRadialGradient(0, 0, R * .72, 0, 0, R * 1.78);
+        halo.addColorStop(0, css(colors.ring, 0)); halo.addColorStop(.27, css(colors.ring, .42)); halo.addColorStop(.48, css(colors.ring, .16)); halo.addColorStop(1, css(colors.ring, 0));
+        ctx.fillStyle = halo; ctx.fillRect(-SIZE, -SIZE, SIZE * 2, SIZE * 2);
+        ctx.fillStyle = css(colors.deep); ctx.beginPath(); ctx.arc(0, 0, R * .99, 0, TAU); ctx.fill();
+        const glow = ctx.createRadialGradient(0, 0, R * .12, 0, 0, R);
+        glow.addColorStop(0, css(colors.ring, 0)); glow.addColorStop(.55, css(colors.ring, .1)); glow.addColorStop(1, css(colors.ring, .5));
+        ctx.fillStyle = glow; ctx.fill();
+    });
+    layer("arms", (ctx) => {
+        for (let k = 0; k < 9; k++) {
+            const turn = (k + noise(k, 2) * .5) / 9 * TAU, sweep = mix(1.9, 3.1, noise(k)), wide = mix(.1, .3, noise(k, 4)), bright = k % 3 === 0;
+            const fade = ctx.createRadialGradient(0, 0, 0, 0, 0, R);
+            fade.addColorStop(0, css(colors.ring, 0)); fade.addColorStop(.3, css(colors.ring, .14));
+            fade.addColorStop(.8, css(bright ? blend(colors.ring, colors.hot, .5) : colors.ring, bright ? .72 : .42)); fade.addColorStop(1, css(bright ? colors.hot : colors.ring, bright ? .9 : .55));
+            const edge = (p, side) => { const a = turn + p * sweep + side * wide * (1 - p) ** .7, r = mix(.985, .04, p ** .8) * R; ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r); };
+            ctx.fillStyle = fade; ctx.beginPath();
+            for (let i = 0; i <= 24; i++) edge(i / 24, 0);
+            for (let i = 24; i >= 0; i--) edge(i / 24, 1);
+            ctx.fill();
+        }
+    });
+    layer("rim", (ctx) => {
+        for (const [grow, width, light, tone, salt] of [[1.02, 3.1, .16, 0, 0], [1.005, 1.7, .38, 0, .6], [1, 1, .95, 0, 0], [.99, .36, .9, .85, .3]]) {
+            ctx.strokeStyle = css(blend(colors.ring, colors.hot, tone), light); ctx.lineWidth = R * .085 * width; ctx.lineJoin = "round";
+            ctx.beginPath();
+            for (let i = 0; i < 120; i++) { const a = i / 120 * TAU, r = R * grow * wander(a, salt); ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r); }
+            ctx.closePath(); ctx.stroke();
+        }
+        for (let i = 0; i < 17; i++) {
+            const life = noise(i, 2), a = noise(i) * TAU, r = 1 + life * (.1 + noise(i, 5) * .22), tail = .16 + noise(i, 7) * .2;
+            ctx.strokeStyle = css(blend(colors.ring, colors.hot, noise(i, 4)), Math.sin(life * Math.PI) * .85); ctx.lineCap = "round"; ctx.lineWidth = Math.max(1, R * .035 * (1 - life * .6));
+            ctx.beginPath();
+            for (let j = 0; j <= 6; j++) { const b = a - tail * j / 6, q = R * (r - (r - 1) * j / 6); ctx.lineTo(Math.cos(b) * q, Math.sin(b) * q); }
+            ctx.stroke();
+        }
+    });
+    // From its tail on the left to the window on the right.
+    picture("wake", 768, 256, (ctx) => {
+        const half = (p) => 124 * mix(.1, 1, 1 - (1 - p) ** 2.4);
+        const along = (stops) => { const g = ctx.createLinearGradient(0, 0, 768, 0); for (const [at, color, light] of stops) g.addColorStop(at, css(color, light)); return g; };
+        ctx.translate(0, 128);
+        for (const [wide, light, tone] of [[1, .5, 0], [.62, .34, .15], [.2, .5, .75]]) {
+            const color = blend(colors.ring, colors.hot, tone);
+            ctx.fillStyle = along([[0, colors.ring, 0], [.5, color, light * .42], [1, color, light]]);
+            ctx.beginPath();
+            for (let i = 0; i <= 40; i++) ctx.lineTo(i / 40 * 768, half(i / 40) * wide);
+            for (let i = 40; i >= 0; i--) ctx.lineTo(i / 40 * 768, -half(i / 40) * wide);
+            ctx.fill();
+        }
+        ctx.strokeStyle = along([[0, colors.ring, 0], [.6, colors.ring, .65], [1, colors.hot, 1]]);
+        for (let i = 0; i < 24; i++) {
+            const across = (noise(i) - .5) * 1.92, start = Math.floor(noise(i, 3) * 25);
+            ctx.lineWidth = .8 + noise(i, 5) * 2.2; ctx.beginPath();
+            for (let j = start; j <= 40; j++) ctx.lineTo(j / 40 * 768, half(j / 40) * across);
+            ctx.stroke();
+        }
+    });
+    // From its tip at the window, at the top, down to its foot in the portal.
+    picture("beam", 256, 512, (ctx) => {
+        const half = (p) => 126 * mix(.12, 1, 1 - (1 - p) ** 2), soft = (p) => Math.min(1, (1 - p) / .22);
+        const down = (light, tone) => { const g = ctx.createLinearGradient(0, 0, 0, 512); for (let i = 0; i <= 12; i++) { const p = i / 12; g.addColorStop(p, css(blend(colors.ring, colors.hot, tone * p), light * p ** 1.1 * soft(p))); } return g; };
+        ctx.translate(128, 0);
+        for (const [wide, light, tone] of [[1, .55, 0], [.6, .4, .3], [.22, .5, .9]]) {
+            ctx.fillStyle = down(light, tone); ctx.beginPath();
+            for (let i = 0; i <= 40; i++) ctx.lineTo(half(i / 40) * wide, i / 40 * 512);
+            for (let i = 40; i >= 0; i--) ctx.lineTo(-half(i / 40) * wide, i / 40 * 512);
+            ctx.fill();
+        }
+        ctx.strokeStyle = down(1, .8);
+        for (let i = 0; i < 17; i++) {
+            const across = (noise(i, 1) - .5) * 1.9, start = Math.floor(noise(i, 3) * 25);
+            ctx.lineWidth = .8 + noise(i, 5) * 1.8; ctx.beginPath();
+            for (let j = start; j <= 40; j++) ctx.lineTo(half(j / 40) * across, j / 40 * 512);
+            ctx.stroke();
+        }
+    });
+    document.body.style.background = "#2b2f36"; document.body.style.color = "#ccc";
+    if (location.hash === "#export") document.body.textContent = JSON.stringify(Object.fromEntries([...document.querySelectorAll("canvas")].map((c) => [c.id, c.toDataURL("image/png")])));
+});
+</script>

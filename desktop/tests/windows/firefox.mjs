@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import {fileURLToPath, pathToFileURL} from "node:url";
+import {requestBridge} from "../bridge-fixture.mjs";
 
 const samePath = (left,right) => path.resolve(left).toLowerCase() === path.resolve(right).toLowerCase();
 const urlKey = value => new URL(value).protocol === "file:" ? path.resolve(fileURLToPath(value)).toLowerCase() : value;
@@ -51,12 +52,36 @@ export async function testFirefox({output,marker,native,invoke,evaluate,wait,cli
         const proof = await ownership();
         return (await invoke("get_windows")).filter(w=>belongs(w,proof,profile));
     }
+    const pairedTabs = new Map();
+    const tabKey = browser => browser.tabs.map(tab=>urlKey(tab.url)).join("|");
+    // Read a profile's saved windows, as the editor's Find saved windows does.
+    async function sessions(profile) {
+        try { return await invoke("firefox_sessions",{profilePath:profile}); }
+        catch (error) {
+            if (!String(error).includes("not written a readable session yet")) throw error;
+            return [];
+        }
+    }
     async function capture(profile) {
         const proof = await ownership();
         // The production API enriches the desktop before returning. Filter
         // immediately; never persist another user's window/profile diagnostics.
         const captured = await invoke("capture_workspace",{name:marker+" Firefox"});
         captured.profile.items = captured.profile.items.filter(item=>belongs(item.window,proof,profile));
+        assert.ok(captured.profile.items.every(item=>!item.browser?.tabs?.length),"Capture must not guess tabs from a window title");
+        // Page titles are unique, but two owned windows can show the same page.
+        // Pair windows seen before by their tabs, then new ones by title.
+        const open = await sessions(profile);
+        const seen = item => pairedTabs.has(item.window.id);
+        for (const item of [...captured.profile.items].sort((a,b)=>seen(b)-seen(a))) {
+            const shows = session => session.tabs.length && item.window.title.includes(session.tabs[session.activeTab-1]?.title);
+            const known = seen(item) ? open.findIndex(session=>shows(session) && tabKey(session)===pairedTabs.get(item.window.id)) : -1;
+            const index = known >= 0 ? known : open.findIndex(shows);
+            if (index < 0) continue;
+            item.browser = open.splice(index,1)[0];
+            delete item.captureNote;
+            if (item.browser.tabs.length > 1) pairedTabs.set(item.window.id,tabKey(item.browser));
+        }
         remember(captured.profile.items.map(item=>({window:item.window,browser:item.browser,captureNote:item.captureNote})));
         return captured.profile;
     }
@@ -97,7 +122,7 @@ export async function testFirefox({output,marker,native,invoke,evaluate,wait,cli
         assert.ok(samePath(item.launch.program,program));
         assert.ok(samePath(item.window.path,program));
         assert.ok(item.browser.tabs.every(tab=>tab.title.startsWith(marker)));
-        checks.push("native Windows Firefox captures the owned profile, executable, two local tabs and selected tab");
+        checks.push("native Windows capture keeps the Firefox executable without guessing tabs, and the profile's saved window supplies both tabs and the selected tab");
 
         captured.id = "firefox-native-fixture"; captured.name = "Owned Firefox workspace";
         const ambiguous = structuredClone(captured);
@@ -132,7 +157,11 @@ export async function testFirefox({output,marker,native,invoke,evaluate,wait,cli
         assert.ok(requested.width>=600 && requested.height>=400,"Firefox acceptance requires room for its normal minimum window size");
         item.window.rect = requested;
         const beforeReuse = (await windows(profiles[0])).map(w=>w.id).sort();
-        const reused = await restore(captured);
+        // A title cannot prove which tabs are open. Without saved tabs the
+        // profile's window is reused; that also links it to this workspace.
+        const profileOnly = structuredClone(captured);
+        Object.assign(profileOnly.items[0].browser,{tabs:[],activeTab:1});
+        const reused = await restore(profileOnly);
         assert.equal(reused.launched,false);
         const existing = await until(()=>windows(profiles[0]),ws=>ws.some(w=>w.id===item.window.id && sameRect(w.rect,requested)),"Firefox reuse floating placement");
         assert.deepEqual(existing.map(w=>w.id).sort(),beforeReuse);
@@ -140,21 +169,28 @@ export async function testFirefox({output,marker,native,invoke,evaluate,wait,cli
 
         const bridge = await invoke("set_bridge_enabled", {enabled:true});
         try {
-            const [port,token] = bridge.pairingCode.split(":");
-            const send = async body => (await fetch(`http://127.0.0.1:${port}/bridge`, {method:"POST",headers:{"Content-Type":"text/plain","Origin":"moz-extension://fixture"},body:JSON.stringify({token,browser:"firefox",profilePath:profiles[0],profileName:"Fixture",...body})})).json();
-            const status = await send({action:"status",windows:[]});
-            assert.equal(status.workspace,captured.name);
+            const send = body => requestBridge(bridge.pairingCode, {browser:"firefox",profilePath:profiles[0],profileName:"Fixture",clientId:"windows-owned-live",sessionId:"windows-owned-session",...body}, "moz-extension://fixture");
+            await invoke("save_workspaces",{store:{version:1,profiles:[captured]}});
             const tabs = structuredClone(item.browser.tabs).reverse();
             const activeTab = tabs.findIndex(tab=>urlKey(tab.url)===urlKey(selectedUrl))+1;
-            const extWindow = {title:tabs[activeTab-1].title,x:requested.x,y:requested.y,width:requested.width,height:requested.height,activeTab,tabs};
-            const update = await send({action:"update",windows:[extWindow]});
-            assert.equal(update.updated,1,JSON.stringify(update));
+            const extWindow = {id:1,title:tabs[activeTab-1].title,x:requested.x,y:requested.y,width:requested.width,height:requested.height,activeTab,tabs};
+            assert.equal((await send({action:"set-live",live:true})).live,true);
+            await send({action:"snapshot",live:true,windows:[extWindow]});
+            assert.deepEqual((await invoke("get_workspaces")).profiles[0].items[0].browser.tabs,item.browser.tabs,"an unlinked window must not change a workspace");
+            const choice = (await send({action:"status"})).workspaces.find(workspace=>workspace.id===captured.id).items[0];
+            const linked = await send({action:"link-current",workspaceId:captured.id,itemIndex:choice.index,windowId:1,expectedRevision:choice.revision,windows:[{...extWindow,title:"",activeTab:0,tabs:[]}]});
+            assert.equal(linked.linked,true,JSON.stringify(linked));
+            const update = await send({action:"snapshot",live:true,windows:[extWindow]});
+            assert.ok(update.received && update.destinations,JSON.stringify(update));
             const updated = (await invoke("get_workspaces")).profiles[0].items[0];
-            assert.deepEqual(updated.browser.tabs,tabs);
+            assert.deepEqual(updated.browser.tabs.map(tab=>urlKey(tab.url)),tabs.map(tab=>urlKey(tab.url)));
             assert.deepEqual(updated.window.rect,requested,"URL update must not change placement");
-            const invalid = await send({token:"wrong",action:"update",windows:[extWindow]});
-            assert.match(invalid.error,/pairing code/);
-            checks.push("local paired extension updates only the active owned Firefox workspace and rejects a wrong code");
+            const [port, token] = bridge.pairingCode.split(":");
+            const wrongCode = `${port}:${token[0] === "0" ? "1" : "0"}${token.slice(1)}`;
+            await assert.rejects(requestBridge(wrongCode, {browser:"firefox",action:"snapshot",live:true,windows:[{...extWindow,tabs:[tabs[0]],activeTab:1}]}, "moz-extension://fixture"));
+            assert.deepEqual((await invoke("get_workspaces")).profiles[0].items[0].browser.tabs,updated.browser.tabs,
+                "an unauthenticated client cannot update the workspace");
+            checks.push("local paired extension updates only the explicitly linked Firefox workspace and rejects a wrong code");
         } finally { await invoke("set_bridge_enabled", {enabled:false}); }
 
         // Change the URLs in the saved workspace while the original browser
@@ -182,9 +218,8 @@ export async function testFirefox({output,marker,native,invoke,evaluate,wait,cli
             const added = profile.items.filter(i=>!beforeReuse.includes(i.window.id));
             const browser = added[0]?.browser;
             return profile.items.length===2 && added.length===1 && browser?.tabs.length===2
-                && browser.tabs.map(t=>urlKey(t.url)).sort().join("|") === changed.items[0].browser.tabs.map(t=>urlKey(t.url)).sort().join("|")
-                && urlKey(browser.tabs[browser.activeTab-1].url)===urlKey(urls[2]);
-        },"changed Firefox URLs create one new window with both tabs and selected tab",90000);
+                && browser.tabs.map(t=>urlKey(t.url)).join("|") === changed.items[0].browser.tabs.map(t=>urlKey(t.url)).join("|");
+        },"changed Firefox URLs create one new window with both tabs in saved order",90000);
         const newWindow = restored.items.find(i=>!beforeReuse.includes(i.window.id));
         assert.deepEqual(newWindow.window.rect,requested);
         const allWindows = (await windows(profiles[0])).map(w=>w.id).sort();
@@ -192,7 +227,7 @@ export async function testFirefox({output,marker,native,invoke,evaluate,wait,cli
         assert.equal(again[0].restored,true,JSON.stringify(again));
         assert.equal(again[0].launched,false,"Matching Firefox URLs must reuse the new window");
         assert.deepEqual((await windows(profiles[0])).map(w=>w.id).sort(),allWindows);
-        checks.push("different saved Firefox URLs create a window with both tabs and selected tab; reopening it reuses that window");
+        checks.push("different saved Firefox URLs create a window with both tabs in saved order; reopening it reuses that window");
         const reordered = structuredClone(changed);
         reordered.items[0].browser.tabs.reverse();
         reordered.items[0].browser.activeTab = 2;
@@ -231,9 +266,8 @@ export async function testFirefox({output,marker,native,invoke,evaluate,wait,cli
             otherCapture = await until(()=>capture(profiles[1]),p=>p.items.length===1
                 && p.items[0].browser && samePath(p.items[0].browser.profilePath,profiles[1])
                 && p.items[0].browser.tabs.length===2
-                && p.items[0].browser.tabs.map(t=>urlKey(t.url)).sort().join("|") === item.browser.tabs.map(t=>urlKey(t.url)).sort().join("|")
-                && urlKey(p.items[0].browser.tabs[p.items[0].browser.activeTab-1]?.url || "about:blank")===urlKey(selectedUrl),"cold Firefox profile restores both tabs and selection",90000);
-            checks.push("a Firefox profile without an open window starts with all saved tabs and its selected tab");
+                && p.items[0].browser.tabs.map(t=>urlKey(t.url)).join("|") === item.browser.tabs.map(t=>urlKey(t.url)).join("|"),"cold Firefox profile restores both tabs in saved order",90000);
+            checks.push("a Firefox profile without an open window starts with all saved tabs in order");
         }
         const other = otherCapture.items[0].window;
         if (profileLock) {
@@ -259,13 +293,16 @@ export async function testFirefox({output,marker,native,invoke,evaluate,wait,cli
         if (competingFocused) assert.equal(otherBefore.active,true,"The conflicting title must be active to exercise profile isolation");
         assert.equal(otherBefore.title,item.window.title,"Focus must preserve the competing identical title");
         assert.ok((await windows(profiles[0])).some(w=>w.title===otherBefore.title),"Both owned profiles must still compete on the same exact title");
-        item.launch.newWindow = false;
-        assert.equal((await restore(captured)).launched,false);
+        // Opening the second profile's workspace replaced this desktop's
+        // association, so use the profile-only item that may reuse a window.
+        assert.equal((await restore(profileOnly)).launched,false);
         await until(()=>windows(profiles[0]),ws=>ws.some(w=>sameRect(w.rect,requested)),"profile-specific reuse despite competing active title");
         assert.deepEqual((await windows(profiles[1]))[0].rect,otherBefore.rect);
         assert.equal((await windows(profiles[0])).length,2);
         checks.push(competingFocused ? "native Windows Firefox reuse rejects an active identical-title window in another owned profile" : "native Windows Firefox reuse leaves another owned profile unchanged (competitor focus unavailable)");
 
+        item.launch.newWindow = false;
+        await invoke("save_workspaces",{store:{version:1,profiles:[captured]}});
         await evaluate("location.reload()");
         await wait("document.querySelector('#show-workspaces') && !document.querySelector('#toggle').disabled","Firefox editor reload");
         await click("#show-workspaces");

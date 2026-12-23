@@ -11,33 +11,6 @@
         return {x: Math.round(value.x), y: Math.round(value.y), width: Math.round(value.width), height: Math.round(value.height)};
     }
     function identity(window) { return {id: String(window.internalId), pid: Number(window.pid || 0)}; }
-    function desktop(value) {
-        if (typeof value === "number") return value > 0 ? {id:"kde-number:" + value, name:"Desktop " + value} : null;
-        if (typeof value === "string") return value ? {id:value, name:""} : null;
-        if (!value) return null;
-        var id = String(value.id || "");
-        return id ? {id:id, name:String(value.name || "")} : null;
-    }
-    function currentDesktop() {
-        var current = desktop(workspace.currentDesktop);
-        if (current && typeof workspace.currentDesktop === "number" && workspace.currentVirtualDesktop && workspace.currentVirtualDesktop.name)
-            current.name = String(workspace.currentVirtualDesktop.name);
-        return current;
-    }
-    function windowDesktops(window, current) {
-        if (window.onAllDesktops) return current ? [current] : [];
-        var values = Array.prototype.slice.call(window.desktops || []);
-        if (typeof workspace.currentDesktop === "number") {
-            values = values.map(function(value) {
-                var number = typeof value === "object" ? Number(value.x11DesktopNumber || 0) : Number(value);
-                if (number <= 0) return null;
-                return {id:"kde-number:" + number, name:typeof value === "object" && value.name ? String(value.name) : "Desktop " + number};
-            }).filter(function(value) { return value !== null; });
-            if (!values.length && Number(window.desktop) > 0) values = [desktop(Number(window.desktop))];
-            return values;
-        }
-        return values.map(desktop).filter(function(value) { return value !== null; });
-    }
     function reply(job, result, error, cancelled) {
         var payload = error ? {error:String(error)} : {result:result};
         if (cancelled) payload.cancelled = true;
@@ -46,7 +19,7 @@
     }
     function snapshot(job, located) {
         var outputs = Warp.screens();
-        var current = located ? currentDesktop() : null;
+        var current = located ? Warp.currentDesktop() : null;
         var candidates = Warp.windows().filter(function(w) {
             return !w.deleted && !w.dock && !w.desktopWindow && !w.skipTaskbar &&
                 (w.normalWindow || w.dialog) && String(w.caption || "") !== "" &&
@@ -75,7 +48,7 @@
                     item.maximizedHorizontal = !!info.maximizeHorizontal;
                     item.maximizedVertical = !!info.maximizeVertical;
                 }
-                result[index] = item && located ? {window:item, desktops:windowDesktops(w, current)} : item;
+                result[index] = item && located ? {window:item, desktops:Warp.windowDesktops(w, current)} : item;
                 if (--pending === 0) {
                     var windows = result.filter(function(item) { return item !== null; });
                     reply(job, located ? {current:current, windows:windows} : windows);
@@ -99,6 +72,25 @@
         if (!found) throw new Error("That desktop is no longer available.");
         return found;
     }
+    // KWin sends a newly shown window its default position and applies that
+    // position when the window acknowledges it, even if we moved the window in
+    // the meantime. A busy app can acknowledge long after its placement was
+    // confirmed, so keep the picker at the requested bounds until it closes.
+    var held = null;
+    function near(a, b) {
+        return ["x", "y", "width", "height"].every(function(key) { return Math.abs(a[key] - b[key]) <= 1; });
+    }
+    function holdBounds(window, bounds) {
+        if (held && held.window === window) { held.bounds = bounds; held.corrections = 0; return; }
+        held = {window:window, bounds:bounds, corrections:0};
+        if (!window.frameGeometryChanged) return;
+        window.frameGeometryChanged.connect(function() {
+            if (!held || held.window !== window || window.deleted || near(window.frameGeometry, held.bounds)) return;
+            // A size KWin will not grant must not become an endless exchange.
+            if (++held.corrections > 8) return;
+            window.frameGeometry = held.bounds;
+        });
+    }
     function execute(job) {
         if (Date.now() > job.expires) { reply(job, null, "Window command expired before it could run."); return; }
         var command = job.command;
@@ -113,11 +105,13 @@
             }));
             return;
         }
-        if (command.kind === "desktop-context") { reply(job, currentDesktop()); return; }
+        if (command.kind === "desktop-context") { reply(job, Warp.currentDesktop()); return; }
         if (command.kind === "switch-desktop") { workspace.currentDesktop = findDesktop(command.desktop); reply(job, true); return; }
         if (command.kind === "focus-editor") {
+            // The editor may not be mapped yet while another of our windows,
+            // such as the sync notice, already is. Keep waiting for it then.
             var editor = Warp.windows().filter(function(w) {
-                return !w.deleted && w.normalWindow && String(w.caption) !== "Window Warp Picker" && Number(w.pid || 0) === WARP_CONTROL.ownPid;
+                return !w.deleted && w.normalWindow && !/^Window Warp (Picker|sync|Workspaces)/.test(String(w.caption)) && Number(w.pid || 0) === WARP_CONTROL.ownPid;
             })[0];
             if (editor) {
                 // Follow the user instead of switching back to the desktop
@@ -144,13 +138,21 @@
         if (command.kind === "pointer-area") {
             var point = command.point;
             var outputs = Warp.screens();
+            function contains(output) {
+                var r = output.geometry;
+                return point.x >= r.x && point.x < r.x + r.width &&
+                    point.y >= r.y && point.y < r.y + r.height;
+            }
             function distance(output) {
                 var r = output.geometry;
                 var dx = Math.max(r.x-point.x, 0, point.x-r.x-r.width);
                 var dy = Math.max(r.y-point.y, 0, point.y-r.y-r.height);
                 return dx*dx+dy*dy;
             }
-            outputs.sort(function(a,b) { return distance(a)-distance(b); });
+            // Outputs own their left/top edges but not their right/bottom
+            // edges. Prefer containment before distance so a shared boundary
+            // belongs to the output actually under the pointer.
+            outputs.sort(function(a,b) { return Number(contains(b))-Number(contains(a)) || distance(a)-distance(b); });
             if (!outputs.length) throw new Error("No connected output is available.");
             reply(job, rect(Warp.area(outputs[0])));
             return;
@@ -159,8 +161,29 @@
             var picker = Warp.windows().filter(function(w) {
                 return !w.deleted && Number(w.pid || 0) === WARP_CONTROL.ownPid && String(w.caption) === "Window Warp Picker";
             })[0];
-            if (picker) { picker.keepAbove = true; picker.frameGeometry = command.bounds; Warp.focus(picker); }
-            reply(job, !!picker);
+            if (!picker) { reply(job, false); return; }
+            picker.keepAbove = true;
+            // A reused picker may belong to an earlier virtual desktop. Put
+            // it on the current one instead of switching the user away.
+            if (!picker.onAllDesktops) {
+                if (typeof workspace.currentDesktop === "number") picker.desktop = workspace.currentDesktop;
+                else picker.desktops = [workspace.currentDesktop];
+            }
+            // An empty activity list already means all activities. Otherwise
+            // move the picker to this activity before focusing it; do not
+            // switch the user's current activity to the picker's old one.
+            if (picker.activities && picker.activities.length && workspace.currentActivity &&
+                picker.activities.indexOf(workspace.currentActivity) < 0) {
+                picker.activities = [workspace.currentActivity];
+            }
+            Warp.focus(picker, true);
+            var placed = near(picker.frameGeometry, command.bounds);
+            holdBounds(picker, command.bounds);
+            // A freshly mapped Wayland window can commit a default position
+            // after its first configure. Reapply until a later query confirms
+            // the requested rectangle, rather than acknowledging the setter.
+            if (!placed) picker.frameGeometry = command.bounds;
+            reply(job, placed);
             return;
         }
         if (command.kind === "app-pull") {

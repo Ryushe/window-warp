@@ -21,8 +21,11 @@
     let browserEdit = null;
     let deletingBrowser = false;
     let refreshPending = false;
+    let hotkeySyncing = false;
+    let queuedHotkeyNotice = undefined;
     let request = 0;
     const expandedBrowsers = new Set();
+    const syncingBrowsers = new Set();
 
     function feedback(message, error = false) {
         window.WarpErrorTimer.set(status, message, {error, hideWhenEmpty:true});
@@ -199,23 +202,20 @@
         sourceContent.replaceChildren(); targetList.replaceChildren();
         document.querySelector("#saved-browser-target-empty").hidden=true;
         document.querySelector("#saved-browser-destination-subtitle").textContent=`Choose where to put these tabs in ${workspace.name}.`;
-        dialogFeedback("Checking for current browser tabs…"); dialogControls();
+        dialogFeedback("Loading saved tabs…"); dialogControls();
         if (typeof dialog.showModal === "function") dialog.showModal(); else dialog.setAttribute("open", "");
         try {
-            const [refreshResult, currentWorkspaces]=await Promise.all([
-                native.core.invoke("refresh_saved_browser", {id:profile.id}).catch(async () => {
-                    const saved=await native.core.invoke("get_saved_browsers");
-                    return {profile:saved.profiles.find(item=>item.id===profile.id),refreshed:false};
-                }),
+            const [saved, currentWorkspaces]=await Promise.all([
+                native.core.invoke("get_saved_browsers"),
                 native.core.invoke("get_workspaces")
             ]);
             if (destination !== opened) return;
-            opened.source=refreshResult.profile;
+            opened.source=saved.profiles.find(item=>item.id===profile.id);
             opened.workspace=currentWorkspaces.profiles.find(item=>item.id===workspace.id);
             if (!opened.source?.items?.[0]?.browser) throw new Error("This saved browser no longer exists.");
             if (!opened.workspace) throw new Error("This workspace no longer exists.");
             renderDestination(opened);
-            dialogFeedback(refreshResult.refreshed ? "Showing current browser tabs." : "Showing saved tabs; the original browser window could not be refreshed.");
+            dialogFeedback("Showing saved tabs. Use Sync tabs first if you want to update this set.");
             (opened.selected ? replaceButton : targetList.querySelector("input") || newButton).focus();
         } catch (error) {
             if (destination === opened) { dialogFeedback(String(error?.message || error), true); dialogControls(); }
@@ -300,11 +300,30 @@
                 try {
                     const results=await native.core.invoke("restore_saved_browser", {id:profile.id});
                     const failed=results.find(result=>!result.restored);
-                    if (failed) throw new Error(failed.error || "Could not open this saved browser.");
+                    const warning=results.find(result=>result.warning)?.warning;
+                    if (failed) throw new Error(`${failed.error || "Could not open this saved browser."}${warning ? ` ${warning}` : ""}`);
                     if (!results.some(result=>result.restored)) throw new Error("The saved browser did not open.");
-                    feedback(results.find(result=>result.warning)?.warning || `Opened ${profile.name}.`);
+                    feedback(warning || `Opened ${profile.name}.`);
                 } finally { open.disabled=deletingBrowser; }
             }));
+            const sync = button("Sync tabs", () => run(async () => {
+                if (syncingBrowsers.has(profile.id)) return;
+                closeChoice(); syncingBrowsers.add(profile.id); sync.disabled=true;
+                feedback(`Checking ${profile.name}…`);
+                try {
+                    const result=await native.core.invoke("refresh_saved_browser", {id:profile.id});
+                    if (!result.refreshed) throw new Error("Could not identify the open browser window. Use Sync tabs beside this browser in the extension.");
+                    await refresh({profileId:profile.id,action:"sync"});
+                    feedback(`Synced ${profile.name}.`);
+                    window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`Synced ${profile.name}.`}}));
+                } finally {
+                    syncingBrowsers.delete(profile.id);
+                    const current=[...list.children].find(card=>card.dataset.profileId===profile.id)?.querySelector('[data-action="sync"]');
+                    if (current) current.disabled=deletingBrowser;
+                }
+            }));
+            sync.dataset.action="sync"; sync.disabled=syncingBrowsers.has(profile.id);
+            sync.setAttribute("aria-label", `Sync tabs for ${profile.name}`);
             const add = button("Add to workspace", async () => {
                 if (!openChoice(panel, add, profile.id, "add")) return;
                 const opened = choice;
@@ -364,7 +383,7 @@
             confirm.className="saved-browser-delete";
             confirmation.append(hint, confirm, keep);
             const remove=iconButton(`Delete saved browser ${profile.name}`, "delete", () => { if (deletingBrowser) return; closeChoice(); confirmation.hidden=false; keep.focus(); }); remove.dataset.action="delete";
-            actions.append(open, add, edit, remove, panel); main.append(checkbox, text, actions); card.append(main, preview, confirmation); list.append(card);
+            actions.append(open, sync, add, edit, remove, panel); main.append(checkbox, text, actions); card.append(main, preview, confirmation); list.append(card);
         }
         window.WarpWorkspaceSelection?.registerBrowsers((store?.profiles || []).map(profile => profile.id));
         if (focusId) {
@@ -373,17 +392,19 @@
         }
     }
     async function refresh(focus = null) {
-        if (!native) return;
-        if (choice || destination || browserEdit || deletingBrowser) { refreshPending=true; return; }
+        if (!native) return false;
+        if (choice || destination || browserEdit || deletingBrowser) { refreshPending=true; return false; }
         const sequence=++request;
         try {
             const next=await native.core.invoke("get_saved_browsers");
             if (sequence === request) {
-                if (choice || destination || browserEdit || deletingBrowser) { refreshPending=true; return; }
+                if (choice || destination || browserEdit || deletingBrowser) { refreshPending=true; return false; }
                 store=next; render();
                 if (focus) [...list.children].find(card => card.dataset.profileId === focus.profileId)?.querySelector(`[data-action="${focus.action}"]`)?.focus();
+                return true;
             }
         } catch (error) { if (sequence === request) feedback(String(error?.message || error), true); }
+        return false;
     }
     document.addEventListener("click", event => {
         if (choice && !choice.panel.contains(event.target) && !choice.trigger.contains(event.target)) closeChoice();
@@ -393,4 +414,63 @@
     });
     document.querySelector("#show-workspaces").addEventListener("click", () => refresh());
     window.addEventListener("warp-saved-browsers-updated", () => refresh());
+    window.addEventListener("warp-edit-saved-browser", async event => {
+        if (browserEdit) { editorFeedback("Finish or cancel this edit before opening another saved browser.", true); return; }
+        if (destination) { dialogFeedback("Finish or cancel this choice before opening another saved browser.", true); return; }
+        if (deletingBrowser) { feedback("Wait for the current deletion to finish, then try again.", true); return; }
+        closeChoice({flush:false});
+        if (!await refresh()) return;
+        const profile=store?.profiles.find(item => item.id === event.detail);
+        const card=[...list.children].find(item => item.dataset.profileId === event.detail);
+        if (!profile || !card) { feedback("That saved browser is no longer available.", true); return; }
+        openBrowserEdit(profile, card.querySelector('[data-action="edit"]'));
+    });
+    window.addEventListener("warp-browser-sync-request", async event => {
+        const noticeId = event.detail?.noticeId;
+        const finishNotice = (phase, message) => {
+            if (noticeId) {
+                native.core.invoke("finish_sync_notice", {id:noticeId, phase, message:message.slice(0, 200)}).catch(() => {});
+            }
+        };
+        const shortName = name => { const chars=Array.from(name); return chars.length > 48 ? `${chars.slice(0,47).join("")}…` : name; };
+        if (hotkeySyncing) { queuedHotkeyNotice = noticeId ?? null; return; }
+        if (browserEdit || destination || deletingBrowser) {
+            const message = "Finish or cancel this edit before using the sync shortcut.";
+            if (browserEdit) editorFeedback(message, true);
+            else if (destination) dialogFeedback(message, true);
+            else feedback("Wait for the browser deletion to finish, then use the sync shortcut.", true);
+            finishNotice("review", "Finish the open browser edit before syncing.");
+            return;
+        }
+        closeChoice();
+        hotkeySyncing = true;
+        try {
+            feedback("Syncing the last linked browser…");
+            const name = await native.core.invoke("sync_last_linked_browser");
+            if (name) {
+                feedback(`Synced ${name}.`);
+                window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`Synced ${name}.`}}));
+                await refresh();
+                finishNotice("success", `Tabs synced: ${shortName(name)}.`);
+                return;
+            }
+            feedback("No linked browser window found. Open or select a saved browser in the extension, then try again.");
+            finishNotice("review", "Choose a sync destination in the browser extension.");
+        } catch (error) {
+            feedback(String(error).replace(/^Error:\s*/i, ""), true);
+            finishNotice("error", "Couldn’t sync tabs. Open Window Warp for details.");
+        } finally {
+            hotkeySyncing = false;
+            if (queuedHotkeyNotice !== undefined) {
+                const next = queuedHotkeyNotice;
+                queuedHotkeyNotice = undefined;
+                window.dispatchEvent(new window.CustomEvent("warp-browser-sync-request", {detail:{noticeId:next}}));
+                return;
+            }
+        }
+        await refresh();
+        const target=list.querySelector('[data-action="sync"]') || document.querySelector("#saved-browsers-heading");
+        if (!target.hasAttribute("tabindex") && target.tagName === "H2") target.tabIndex=-1;
+        target.scrollIntoView?.({block:"center"}); target.focus({preventScroll:true});
+    });
 })();

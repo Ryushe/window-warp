@@ -17,8 +17,11 @@ use windows_sys::Win32::{
 mod desktops;
 #[path = "windows_gestures.rs"]
 mod gestures;
+#[path = "windows_motion.rs"]
+mod motion;
 #[path = "windows_reserved.rs"]
 mod reserved;
+pub use motion::Workspace as WorkspaceMotion;
 
 #[derive(Clone, Copy)]
 struct Placement {
@@ -238,7 +241,24 @@ pub fn monitor_options(_: &AppHandle) -> Result<Vec<crate::MonitorOption>, Strin
             .collect())
     }
 }
+pub fn set_motion(_: &AppHandle, on: bool) {
+    motion::set_enabled(on);
+}
+pub fn workspace_motion(
+    _: &AppHandle,
+    windows: &[&crate::workspaces::WindowInfo],
+) -> WorkspaceMotion {
+    let all = unsafe { monitors() }.unwrap_or_default();
+    let targets = display_targets();
+    let areas: Vec<_> = windows
+        .iter()
+        .filter(|window| !window.minimized)
+        .filter_map(|window| saved_monitor(window, &all, &targets))
+        .collect();
+    motion::workspace(&areas)
+}
 unsafe fn place(hwnd: HWND, target: Rect, maximized: bool) -> Result<(), String> {
+    let flight = motion::before(hwnd as isize, target, maximized);
     if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
         ShowWindow(hwnd, SW_RESTORE);
     }
@@ -256,6 +276,9 @@ unsafe fn place(hwnd: HWND, target: Rect, maximized: bool) -> Result<(), String>
     }
     if maximized {
         ShowWindow(hwnd, SW_MAXIMIZE);
+    }
+    if let Some(flight) = flight {
+        flight.landed();
     }
     Ok(())
 }
@@ -978,6 +1001,9 @@ pub fn super_key_down() -> bool {
     // The hook's own key state. GetAsyncKeyState stays up after a swallowed Win.
     reserved::super_down()
 }
+pub fn super_key_recently_released() -> bool {
+    reserved::super_recently_released()
+}
 pub fn capture_active() -> bool {
     reserved::capturing()
 }
@@ -1035,15 +1061,7 @@ unsafe fn restore_native(
         }
         let all = monitors()?;
         let targets = display_targets();
-        let target = all
-            .iter()
-            .find(|(id, _)| {
-                !saved.monitor_name.is_empty()
-                    && (monitor_identifier(*id, &targets).eq_ignore_ascii_case(&saved.monitor_name)
-                        || monitor_name(*id).eq_ignore_ascii_case(&saved.monitor_name))
-            })
-            .unwrap_or(&all[saved.monitor.saturating_sub(1).min(all.len() - 1)])
-            .1;
+        let target = saved_monitor(saved, &all, &targets).ok_or("No monitor is connected.")?;
         place(
             hwnd,
             relative(saved.rect, saved.work_area, target),
@@ -1054,6 +1072,30 @@ unsafe fn restore_native(
         }
         Ok(())
     }
+}
+
+/// The work area a saved window belongs to on the monitors connected now.
+fn saved_monitor(
+    saved: &crate::workspaces::WindowInfo,
+    all: &[(usize, Rect)],
+    targets: &HashMap<String, DisplayTarget>,
+) -> Option<Rect> {
+    let named = |id: usize| unsafe {
+        !saved.monitor_name.is_empty()
+            && (monitor_identifier(id, targets).eq_ignore_ascii_case(&saved.monitor_name)
+                || monitor_name(id).eq_ignore_ascii_case(&saved.monitor_name))
+    };
+    all.iter()
+        .find(|(id, _)| named(*id))
+        .or_else(|| {
+            all.get(
+                saved
+                    .monitor
+                    .saturating_sub(1)
+                    .min(all.len().saturating_sub(1)),
+            )
+        })
+        .map(|(_, area)| *area)
 }
 
 fn tile_rect(area: Rect, direction: &str) -> Rect {
@@ -1533,14 +1575,37 @@ pub fn retile_window(
 }
 
 pub(super) fn run_binding(app: &AppHandle, binding: &Binding, settings: &Settings) {
-    if crate::app_actions::is_control(&binding.action) {
-        crate::app_actions::dispatch(app, &binding.action);
-    } else if binding.action == "pull-app" {
+    if matches!(
+        binding.action.as_str(),
+        "pull-app" | "open-workspaces" | "sync-gesture"
+    ) {
         if let Err(message) = gestures::press(app, binding, settings) {
             let _ = app.emit("warp-error", message);
+            if binding.action == "open-workspaces" {
+                crate::show(app);
+            }
         }
+    } else if crate::app_actions::is_control(&binding.action) {
+        crate::app_actions::dispatch(app, &binding.action);
     } else if let Err(message) = unsafe { execute(binding, settings) } {
         let _ = app.emit("warp-error", message);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutRoute {
+    Hook,
+    Registered,
+    HookAndRegistered,
+}
+
+fn shortcut_route(binding: &Binding) -> ShortcutRoute {
+    if reserved::is_super(&binding.shortcut) {
+        ShortcutRoute::Hook
+    } else if binding.action == "sync-gesture" {
+        ShortcutRoute::HookAndRegistered
+    } else {
+        ShortcutRoute::Registered
     }
 }
 
@@ -1599,11 +1664,20 @@ pub fn enable(app: &AppHandle, config: &Config) -> Result<(), String> {
         }
     }
     for (binding, shortcut) in bindings {
-        if reserved::is_super(&binding.shortcut) {
+        let route = shortcut_route(&binding);
+        // Non-Super sync keeps RegisterHotKey as a fallback if another hook
+        // prevents observation. If our hook sees the chord, it consumes the
+        // base key before Windows can queue a duplicate WM_HOTKEY.
+        if matches!(
+            route,
+            ShortcutRoute::Hook | ShortcutRoute::HookAndRegistered
+        ) {
             hooked.push(reserved::Armed {
                 settings: config.settings.clone(),
-                binding,
+                binding: binding.clone(),
             });
+        }
+        if route == ShortcutRoute::Hook {
             continue;
         }
         let key = binding.shortcut.clone();
@@ -1634,13 +1708,20 @@ pub fn enable(app: &AppHandle, config: &Config) -> Result<(), String> {
     }
     drop(installed);
     reserved::stop_recording();
-    if let Err(error) = reserved::set_active(app.clone(), hooked) {
+    if let Err(error) = gestures::enable() {
         let mut installed = ACTION_SHORTCUTS.lock().map_err(|e| e.to_string())?;
         let keys = installed.clone();
         let _ = unregister_tracked(app, &mut installed, &keys);
         return Err(error);
     }
-    gestures::enable()
+    if let Err(error) = reserved::set_active(app.clone(), hooked) {
+        let _ = gestures::cancel();
+        let mut installed = ACTION_SHORTCUTS.lock().map_err(|e| e.to_string())?;
+        let keys = installed.clone();
+        let _ = unregister_tracked(app, &mut installed, &keys);
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn disable(app: &AppHandle) -> Result<(), String> {
@@ -1680,6 +1761,20 @@ pub fn shutdown(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn non_super_sync_uses_hook_and_retains_registered_fallback() {
+        use super::{shortcut_route, ShortcutRoute};
+        let mut binding = crate::config::Config::default().bindings[0].clone();
+        binding.action = "sync-gesture".into();
+        binding.shortcut = "Ctrl+Alt+Shift+F22".into();
+        assert_eq!(shortcut_route(&binding), ShortcutRoute::HookAndRegistered);
+        binding.shortcut = "Super+Y".into();
+        assert_eq!(shortcut_route(&binding), ShortcutRoute::Hook);
+        binding.action = "pull-app".into();
+        binding.shortcut = "Ctrl+Alt+Shift+F22".into();
+        assert_eq!(shortcut_route(&binding), ShortcutRoute::Registered);
+    }
+
     #[test]
     fn moves_only_its_own_window_back_to_the_current_virtual_desktop() {
         use super::*;

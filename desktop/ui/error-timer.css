@@ -1,4 +1,4 @@
-.timed-error:not(.app-alert) { position: relative; }
+.timed-error:not(.app-alert):not(.sync-notice) { position: relative; }
 .timed-error { overflow: hidden; }
 .app-alert #app-alert-text { min-width: 0; overflow-wrap: anywhere; }
 #quick-message.timed-error, #quick-conflict-error.timed-error,
@@ -16,6 +16,7 @@
   pointer-events: none;
 }
 .timed-error.timer-paused::after { animation-play-state: paused; }
+.sync-notice.timed-error::after { background: var(--on, #3dbe6e); }
 .timed-error:focus-visible { outline: 2px solid var(--chord, #e7a097); outline-offset: 2px; }
 @keyframes error-countdown { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 @media (prefers-reduced-motion: reduce) {

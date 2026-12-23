@@ -183,7 +183,8 @@ pub fn snapshot_for_binding(
     if binding.windows_match.is_some() && binding.app_matches.is_empty() {
         return Err("Windows window-match rules cannot run on KDE. Adapt the binding to a KDE app identifier first.".into());
     }
-    snapshot(app)
+    // Like Windows, a shortcut only chooses between this desktop's windows.
+    snapshot_current(app)
 }
 pub fn restore_window(
     app: &AppHandle,
@@ -258,15 +259,23 @@ pub fn show_radial(app: &AppHandle, bounds: crate::geometry::Rect) -> Result<(),
         .get_webview_window("radial")
         .ok_or("The window picker is unavailable.")?;
     window.show().map_err(|e| e.to_string())?;
-    for _ in 0..15 {
+    let mut confirmed = 0;
+    for _ in 0..30 {
         if crate::linux_control::request(
             app,
             serde_json::json!({"kind":"show-radial","bounds":bounds}),
         )? == serde_json::Value::Bool(true)
         {
-            return Ok(());
+            confirmed += 1;
+            // Wayland can commit its initial default rectangle after mapping.
+            // Require consecutive observations before giving the picker control.
+            if confirmed >= 3 {
+                return Ok(());
+            }
+        } else {
+            confirmed = 0;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
     Err("KWin could not place the window picker.".into())
 }
@@ -289,7 +298,7 @@ pub fn pull_selected(
     Ok(())
 }
 
-fn qdbus() -> Result<String, String> {
+pub(crate) fn qdbus() -> Result<String, String> {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     if !desktop.split(':').any(|d| d.eq_ignore_ascii_case("KDE")) {
         return Err(
@@ -307,7 +316,7 @@ fn qdbus() -> Result<String, String> {
     }
     Err("Qt's qdbus tool is missing. Install qdbus for Plasma 5, or your distribution's Qt 6 tools package for Plasma 6.".into())
 }
-fn call(program: &str, args: &[&str]) -> Result<String, String> {
+pub(crate) fn call(program: &str, args: &[&str]) -> Result<String, String> {
     let output = Command::new(program)
         .arg("org.kde.KWin")
         .args(args)
@@ -390,7 +399,7 @@ pub(crate) fn enable_window_actions(app: &AppHandle, config: &Config) -> Result<
     active.bindings.retain(|b| b.action != "toggle-pause");
     // Keep indices stable for the non-gesture action IDs.
     for binding in &mut active.bindings {
-        if binding.action == "pull-app" {
+        if crate::linux_gestures::is_physical_action(&binding.action) {
             binding.enabled = false;
         }
     }
@@ -402,8 +411,14 @@ pub(crate) fn disable_window_actions() -> Result<(), String> {
     unload_script(SCRIPT_NAME)
 }
 
+pub fn set_motion(app: &AppHandle, on: bool) {
+    crate::linux_motion::set(app, on);
+}
+pub use crate::linux_motion::{workspace as workspace_motion, WorkspaceMotion};
+
 pub fn shutdown(app: &AppHandle) {
     let _ = crate::linux_gestures::stop();
+    crate::linux_motion::shutdown();
     let _ = unload_script("window-warp-retile-session");
     let _ = unload_script("window-warp-pause-session");
     let _ = crate::linux_override::restore();
@@ -415,19 +430,43 @@ pub fn load_script(
     filename: &str,
     source: &str,
 ) -> Result<(), String> {
-    let program = qdbus()?;
-    unload_script(name)?;
     let directory = app.path().app_data_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     let path = directory.join(filename);
+    let source = |ticket: &str| {
+        Ok(format!("{source}\ncallDBus(\"com.windowwarp.Control\", \"/Control\", \"com.windowwarp.Control\", \"ScriptReady\", {});", serde_json::to_string(ticket).map_err(|e| e.to_string())?))
+    };
+    start_script(name, &path, source, "loadScript", 5)
+}
+/// Loads a QML script, which reports for itself that it is ready.
+pub(crate) fn load_light(name: &str, path: &std::path::Path, source: &str) -> Result<(), String> {
+    let source = |ticket: &str| {
+        Ok(source.replace(
+            "@TICKET@",
+            &serde_json::to_string(ticket).map_err(|e| e.to_string())?,
+        ))
+    };
+    start_script(name, path, source, "loadDeclarativeScript", 2)
+}
+fn start_script(
+    name: &str,
+    path: &std::path::Path,
+    source: impl FnOnce(&str) -> Result<String, String>,
+    method: &str,
+    seconds: u64,
+) -> Result<(), String> {
+    // KWin numbers scripts as they load, so only load one at a time.
+    static LOADING: Mutex<()> = Mutex::new(());
+    let _loading = LOADING.lock().map_err(|e| e.to_string())?;
+    let program = qdbus()?;
+    unload_script(name)?;
     let ticket = ScriptTicket(uuid::Uuid::new_v4().to_string());
     let (reply, ready) = mpsc::sync_channel(1);
     SCRIPT_READY
         .lock()
         .map_err(|e| e.to_string())?
         .insert(ticket.0.clone(), reply);
-    let source = format!("{source}\ncallDBus(\"com.windowwarp.Control\", \"/Control\", \"com.windowwarp.Control\", \"ScriptReady\", {});", serde_json::to_string(&ticket.0).map_err(|e| e.to_string())?);
-    fs::write(&path, source).map_err(|e| e.to_string())?;
+    fs::write(path, source(&ticket.0)?).map_err(|e| e.to_string())?;
     // Plasma 5 assigns IDs from its current script count. Removing an earlier
     // script can leave another object at the ID returned by the next load.
     let previous_paths = call(&program, &[])?;
@@ -435,7 +474,7 @@ pub fn load_script(
         &program,
         &[
             "/Scripting",
-            "org.kde.kwin.Scripting.loadScript",
+            &format!("org.kde.kwin.Scripting.{method}"),
             path.to_str().ok_or("Invalid script path")?,
             name,
         ],
@@ -472,7 +511,7 @@ pub fn load_script(
     }
     .and_then(|_| {
         ready
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(seconds))
             .map(|_| String::new())
             .map_err(|_| {
                 format!("KWin did not finish starting {name}. Its shortcuts remain paused.")
@@ -560,6 +599,7 @@ fn owns_shortcut(script: &str, id: &str) -> bool {
             "open-editor",
             "open-workspaces",
             "update-workspace",
+            "sync-browser",
         ]
         .iter()
         .any(|action| id.starts_with(&format!("window-warp-{action}-"))),

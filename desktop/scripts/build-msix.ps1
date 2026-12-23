@@ -12,13 +12,15 @@ The output is not installed or signed. Existing packages are never overwritten.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [string]$Binary = "$PSScriptRoot/../src-tauri/target/release/window-warp.exe",
-    [string]$OutputDirectory = "$PSScriptRoot/../src-tauri/target/release/bundle/msix",
+    [string]$Binary = '',
+    [string]$OutputDirectory = '',
     [string]$MakeAppx = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $desktop = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+if (-not $Binary) { $Binary = Join-Path $desktop 'src-tauri/target/release/window-warp.exe' }
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path $desktop 'src-tauri/target/release/bundle/msix' }
 $binaryPath = (Resolve-Path -LiteralPath $Binary).Path
 $packageRoot = Join-Path $desktop 'packaging/msix'
 $manifestPath = Join-Path $packageRoot 'AppxManifest.xml'

@@ -1,0 +1,13 @@
+{
+    "KPackageStructure": "KWin/Effect",
+    "KPlugin": {
+        "Category": "Window Management",
+        "Description": "Windows moved by Window Warp stretch and leave a trail of light",
+        "EnabledByDefault": false,
+        "Id": "window-warp-motion",
+        "Name": "Window Warp"
+    },
+    "X-KDE-Ordering": 90,
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+}

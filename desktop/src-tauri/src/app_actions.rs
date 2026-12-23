@@ -45,23 +45,32 @@ fn focused_window(app: &AppHandle) -> Result<Option<crate::workspaces::WindowInf
 pub fn is_control(action: &str) -> bool {
     matches!(
         action,
-        "toggle-pause" | "open-editor" | "open-workspaces" | "update-workspace"
+        "toggle-pause"
+            | "open-editor"
+            | "open-workspaces"
+            | "update-workspace"
+            | "sync-browser"
+            | "sync-gesture"
     )
 }
 
-// A second editor press can arrive while the first is still opening the
-// popup. Preserve those presses until the opening operation finishes.
+// Preserve editor presses while its popup opens and a browser sync requested
+// while another control action is still running.
 #[derive(Default)]
 struct ControlQueue {
     editor_active: bool,
     pending_editor: usize,
+    pending_browser_sync: bool,
 }
 
 impl ControlQueue {
-    fn start(&mut self, busy: &AtomicBool, editor: bool) -> bool {
+    fn start(&mut self, busy: &AtomicBool, editor: bool, browser_sync: bool) -> bool {
         if busy.swap(true, Ordering::SeqCst) {
             if editor && self.editor_active {
                 self.pending_editor = self.pending_editor.saturating_add(1);
+            }
+            if browser_sync {
+                self.pending_browser_sync = true;
             }
             return false;
         }
@@ -77,9 +86,19 @@ impl ControlQueue {
         true
     }
 
+    fn next_browser_sync(&mut self) -> bool {
+        if !self.pending_browser_sync {
+            return false;
+        }
+        self.pending_browser_sync = false;
+        self.editor_active = false;
+        true
+    }
+
     fn clear(&mut self, busy: &AtomicBool) {
         self.editor_active = false;
         self.pending_editor = 0;
+        self.pending_browser_sync = false;
         busy.store(false, Ordering::SeqCst);
     }
 }
@@ -87,8 +106,10 @@ impl ControlQueue {
 static CONTROL_QUEUE: Mutex<ControlQueue> = Mutex::new(ControlQueue {
     editor_active: false,
     pending_editor: 0,
+    pending_browser_sync: false,
 });
 static WORKSPACE_CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static WORKSPACE_DISPATCH: Mutex<()> = Mutex::new(());
 static WORKSPACE_ENRICHMENT: Mutex<()> = Mutex::new(());
 
 fn publish_workspace(
@@ -102,7 +123,7 @@ fn publish_workspace(
     if WORKSPACE_CAPTURE_SEQUENCE.load(Ordering::SeqCst) != sequence {
         return Ok(());
     }
-    *pending = Some(request);
+    pending.push_back(request);
     drop(pending);
     if show {
         crate::show(app);
@@ -110,17 +131,23 @@ fn publish_workspace(
     app.emit("warp-control", ()).map_err(|e| e.to_string())
 }
 
-fn capture_workspace(app: &AppHandle, sequence: u64) -> Result<(), String> {
+fn capture_workspace(app: &AppHandle, sequence: u64, notice_id: u64) -> Result<(), String> {
     if !*app
         .state::<crate::Runtime>()
         .enabled
         .lock()
         .map_err(|e| e.to_string())?
     {
+        crate::sync_notice::finish(
+            app,
+            notice_id,
+            "review",
+            "Shortcuts are paused. Resume them to sync.",
+        );
         return Ok(());
     }
     // Preserve the current desktop's windows before bringing Warp forward.
-    let windows = crate::platform::snapshot(app)?;
+    let windows = crate::platform::snapshot_current(app)?;
     if WORKSPACE_CAPTURE_SEQUENCE.load(Ordering::SeqCst) != sequence {
         return Ok(());
     }
@@ -131,8 +158,8 @@ fn capture_workspace(app: &AppHandle, sequence: u64) -> Result<(), String> {
     publish_workspace(
         app,
         sequence,
-        json!({"action":"update-workspace", "captureId":sequence, "capturing":true, "capture":{"profile":&profile,"suggestedId":&suggested}}),
-        true,
+        json!({"action":"update-workspace", "captureId":sequence, "noticeId":notice_id, "capturing":true, "capture":{"profile":&profile,"suggestedId":&suggested}}),
+        app.get_webview_window("sync-status").is_none(),
     )?;
     // A later shortcut can show its own draft immediately, while only the
     // newest request is allowed to finish the slower browser enrichment.
@@ -144,7 +171,7 @@ fn capture_workspace(app: &AppHandle, sequence: u64) -> Result<(), String> {
     publish_workspace(
         app,
         sequence,
-        json!({"action":"update-workspace", "captureId":sequence, "capturing":false, "capture":{"profile":profile,"suggestedId":suggested}}),
+        json!({"action":"update-workspace", "captureId":sequence, "noticeId":notice_id, "capturing":false, "capture":{"profile":profile,"suggestedId":suggested}}),
         false,
     )
 }
@@ -168,12 +195,26 @@ impl Drop for ControlGuard<'_> {
 // A browser button is an explicit UI action and must also work while global
 // shortcuts are paused. Keep any already-pending control request intact.
 pub fn show_workspaces(app: &AppHandle) -> Result<(), String> {
+    show_workspace_request(app, json!({"action":"open-workspaces"}))
+}
+
+pub fn edit_workspace_item(app: &AppHandle, id: &str, saved_browser: bool) -> Result<(), String> {
+    show_workspace_request(
+        app,
+        json!({
+            "action": if saved_browser { "edit-saved-browser" } else { "edit-workspace" },
+            "id": id,
+        }),
+    )
+}
+
+fn show_workspace_request(app: &AppHandle, request: serde_json::Value) -> Result<(), String> {
     let runtime = app.state::<crate::Runtime>();
     let mut pending = runtime.control_request.lock().map_err(|e| e.to_string())?;
-    if pending.is_some() {
+    if !pending.is_empty() {
         return Err("Window Warp is handling another request. Try again.".into());
     }
-    *pending = Some(json!({"action":"open-workspaces"}));
+    pending.push_back(request);
     drop(pending);
     crate::show(app);
     app.emit("warp-control", ()).map_err(|e| e.to_string())?;
@@ -185,14 +226,33 @@ pub fn dispatch(app: &AppHandle, action: &str) {
         return;
     }
     if action == "update-workspace" {
+        if !app
+            .state::<crate::Runtime>()
+            .enabled
+            .lock()
+            .map(|enabled| *enabled)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let _dispatch = WORKSPACE_DISPATCH
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let sequence = WORKSPACE_CAPTURE_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
+        let notice_id = crate::sync_notice::begin(app, "Syncing workspace…");
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            if let Err(error) = capture_workspace(&app, sequence) {
+            if let Err(error) = capture_workspace(&app, sequence, notice_id) {
+                crate::sync_notice::finish(
+                    &app,
+                    notice_id,
+                    "error",
+                    "Workspace sync failed. Open Window Warp for details.",
+                );
                 let _ = publish_workspace(
                     &app,
                     sequence,
-                    json!({"action":"workspace-capture-failed", "captureId":sequence, "error":error}),
+                    json!({"action":"workspace-capture-failed", "captureId":sequence, "noticeId":notice_id, "error":error}),
                     true,
                 );
             }
@@ -203,7 +263,11 @@ pub fn dispatch(app: &AppHandle, action: &str) {
     let needs_capture_slot = action != "toggle-pause";
     if needs_capture_slot {
         let mut queue = CONTROL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if !queue.start(&runtime.control_busy, action == "open-editor") {
+        if !queue.start(
+            &runtime.control_busy,
+            action == "open-editor",
+            action == "sync-browser",
+        ) {
             return;
         }
     }
@@ -219,7 +283,16 @@ pub fn dispatch(app: &AppHandle, action: &str) {
             if let Err(error) = run(&app, &action) {
                 let _ = app.emit("warp-error", error);
                 crate::show(&app);
-                // A failed operation should not replay queued editor presses.
+                // Do not replay editor presses after a failed popup, but keep
+                // an independent browser sync requested in the meantime.
+                if needs_capture_slot {
+                    let mut queue = CONTROL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.pending_editor = 0;
+                    if queue.next_browser_sync() {
+                        action = "sync-browser".to_string();
+                        continue;
+                    }
+                }
                 break;
             }
             if !needs_capture_slot {
@@ -228,6 +301,8 @@ pub fn dispatch(app: &AppHandle, action: &str) {
             let mut queue = CONTROL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             if queue.next_editor() {
                 action = "open-editor".to_string();
+            } else if queue.next_browser_sync() {
+                action = "sync-browser".to_string();
             } else {
                 // Disarm under the lock: a new dispatch must not have its
                 // busy flag cleared by this worker's Drop implementation.
@@ -253,6 +328,7 @@ fn run(app: &AppHandle, action: &str) -> Result<(), String> {
         return Ok(());
     }
     let request = match action {
+        "open-workspaces" => return crate::workspace_launcher::show(app),
         "open-editor" => {
             let window = app
                 .get_webview_window("quick")
@@ -316,16 +392,35 @@ fn run(app: &AppHandle, action: &str) -> Result<(), String> {
             app.emit("quick-edit", payload).map_err(|e| e.to_string())?;
             return Ok(());
         }
-        "open-workspaces" => json!({"action":action}),
+        "sync-browser" => {
+            let notice_id = crate::sync_notice::begin(app, "Syncing browser tabs…");
+            json!({"action":action, "noticeId":notice_id})
+        }
         _ => return Err("Unknown application shortcut.".into()),
     };
-    *app.state::<crate::Runtime>()
-        .control_request
-        .lock()
-        .map_err(|e| e.to_string())? = Some(request);
-    crate::show(app);
-    app.emit("warp-control", ()).map_err(|e| e.to_string())?;
-    Ok(())
+    let notice_id = request.get("noticeId").and_then(|value| value.as_u64());
+    let result = (|| {
+        app.state::<crate::Runtime>()
+            .control_request
+            .lock()
+            .map_err(|e| e.to_string())?
+            .push_back(request);
+        if notice_id.is_none() || app.get_webview_window("sync-status").is_none() {
+            crate::show(app);
+        }
+        app.emit("warp-control", ()).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        if let Some(id) = notice_id {
+            crate::sync_notice::finish(
+                app,
+                id,
+                "error",
+                "Browser sync failed. Open Window Warp for details.",
+            );
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -340,15 +435,15 @@ mod tests {
         let mut queue = ControlQueue::default();
 
         assert!(
-            queue.start(&busy, true),
+            queue.start(&busy, true, false),
             "first press starts opening the popup"
         );
         assert!(
-            !queue.start(&busy, true),
+            !queue.start(&busy, true, false),
             "second press must wait until opening finishes"
         );
         assert!(
-            !queue.start(&busy, true),
+            !queue.start(&busy, true, false),
             "a third distinct press is also preserved"
         );
         assert!(
@@ -359,7 +454,10 @@ mod tests {
         assert!(!queue.next_editor());
         queue.clear(&busy);
         assert!(!busy.load(Ordering::SeqCst));
-        assert!(queue.start(&busy, true), "later presses can start normally");
+        assert!(
+            queue.start(&busy, true, false),
+            "later presses can start normally"
+        );
     }
 
     #[test]
@@ -367,17 +465,39 @@ mod tests {
         let busy = AtomicBool::new(false);
         let mut queue = ControlQueue::default();
 
-        assert!(queue.start(&busy, false));
-        assert!(!queue.start(&busy, true));
+        assert!(queue.start(&busy, false, false));
+        assert!(!queue.start(&busy, true, false));
         assert!(!queue.next_editor());
         queue.clear(&busy);
-        assert!(queue.start(&busy, true));
-        assert!(!queue.start(&busy, false));
+        assert!(queue.start(&busy, true, false));
+        assert!(!queue.start(&busy, false, false));
         assert!(
             !queue.next_editor(),
             "other controls keep their existing busy behavior"
         );
         queue.clear(&busy);
+    }
+
+    #[test]
+    fn browser_sync_waits_for_a_busy_control_and_coalesces_repeats() {
+        let busy = AtomicBool::new(false);
+        let mut queue = ControlQueue::default();
+
+        assert!(queue.start(&busy, true, false));
+        assert!(!queue.start(&busy, false, true));
+        assert!(!queue.start(&busy, false, true));
+        assert!(!queue.start(&busy, true, false));
+        assert!(queue.next_editor());
+        assert!(!queue.next_editor());
+        assert!(queue.next_browser_sync());
+        assert!(!queue.next_browser_sync());
+        assert!(!queue.start(&busy, true, false));
+        assert!(
+            !queue.next_editor(),
+            "editor presses are not queued during browser sync"
+        );
+        queue.clear(&busy);
+        assert!(queue.start(&busy, false, true));
     }
 
     fn window(app_id: &str, title: &str) -> WindowInfo {

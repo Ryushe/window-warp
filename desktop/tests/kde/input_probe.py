@@ -66,6 +66,10 @@ result = {"events": events, "errors": failure}
 print(json.dumps(result, indent=2))
 names = [event[0] for event in events]
 modifier = names.index("modifier-up")
+# KGlobalAccel 6.8.4 ends a shortcut when its key is released; earlier versions
+# end it with the first released modifier. The app relies on neither: the native
+# companion reports physical releases itself.
 assert (not failure and names[0] == "keys-down" and modifier > 1
         and all(name == "pressed" for name in names[1:modifier])
-        and names[modifier:] == ["modifier-up", "released", "remaining-up"]), result
+        and names[modifier:] in (["modifier-up", "released", "remaining-up"],
+                                 ["modifier-up", "remaining-up", "released"])), result

@@ -28,8 +28,10 @@ function actionSummary(action) {
         "focus-app": "Cycle windows",
         "toggle-pause": "Pause or resume",
         "open-editor": "Edit this app",
-        "open-workspaces": "Browse workspaces",
-        "update-workspace": "Capture workspace"
+        "open-workspaces": "Open workspaces · hold for favorites",
+        "update-workspace": "Capture workspace",
+        "sync-browser": "Sync a saved browser",
+        "sync-gesture": "Sync workspace · double press for browser"
     }[name] || "Action";
 }
 function themeStorage() {
@@ -91,6 +93,19 @@ $("#app-alert-dismiss").addEventListener("click", () => {
     const alert = $("#app-alert");
     window.WarpErrorTimer.cancel(alert);
     alert.hidden = true;
+});
+window.addEventListener("warp-sync-complete", event => {
+    const text = event.detail?.message;
+    if (!text) return;
+    const notice = $("#sync-notice");
+    $("#sync-notice-text").textContent = text;
+    notice.hidden = false;
+    window.WarpErrorTimer.start(notice, () => { notice.hidden = true; });
+});
+$("#sync-notice-dismiss").addEventListener("click", () => {
+    const notice = $("#sync-notice");
+    window.WarpErrorTimer.cancel(notice);
+    notice.hidden = true;
 });
 function updateShortcutSelection() {
     const bindings = config?.bindings || [];
@@ -355,7 +370,7 @@ function render() {
     $("#hold-enabled").checked = config.settings?.holdTileEnabled ?? true;
     $("#hold-delay").value = config.settings?.holdDelayMs ?? 400;
     $("#hold-mode").value = config.settings?.holdMode ?? "tile";
-    $("#hold-hint").textContent = "Tap to pull or send the app. Hold to tile from the original pointer position, or choose a window in the radial picker. Release in the center to cancel; Escape also cancels.";
+    $("#hold-hint").textContent = "Tap an app shortcut to pull or send it; hold to tile or choose a window. Hold the workspace shortcut for favorite workspaces. Release in the center to cancel; Escape also cancels.";
     filterBindings();
     controls();
 }
@@ -371,16 +386,18 @@ function receiveControl() {
     if (!config || busy) return;
     perform(async () => {
         controlPending = false;
-        const request = await native.core.invoke("take_control_request");
-        if (!request) return;
-        if (request.action !== "open-editor") {
-            window.dispatchEvent(new window.CustomEvent("warp-workspace-request", {detail:request}));
-            return;
+        while (true) {
+            const request = await native.core.invoke("take_control_request");
+            if (!request) break;
+            if (request.action !== "open-editor") {
+                window.dispatchEvent(new window.CustomEvent("warp-workspace-request", {detail:request}));
+                continue;
+            }
+            if (!request.window) { message("No active app was available. Focus an application window, then press the shortcut again.", true); continue; }
+            const app = request.window.appId || request.window.path?.split(/[\\/]/).pop() || request.window.desktopId;
+            if (!app) { message("This window has no usable app identifier.", true); continue; }
+            openQuick(app);
         }
-        if (!request.window) { message("No active app was available. Focus an application window, then press the shortcut again.", true); return; }
-        const app = request.window.appId || request.window.path?.split(/[\\/]/).pop() || request.window.desktopId;
-        if (!app) { message("This window has no usable app identifier.", true); return; }
-        openQuick(app);
     });
 }
 function appBindingIndex(app) {
@@ -693,6 +710,7 @@ async function init() {
         });
         await native.event.listen("warp-control", receiveControl);
         await native.event.listen("warp-browser-updated", (event) => window.dispatchEvent(new CustomEvent("warp-browser-updated", {detail:event.payload})));
+        await native.event.listen("warp-workspaces-updated", (event) => window.dispatchEvent(new CustomEvent("warp-workspaces-updated", {detail:event.payload})));
         await native.event.listen("warp-saved-browsers-updated", () => window.dispatchEvent(new CustomEvent("warp-saved-browsers-updated")));
         await native.event.listen("warp-desktop-changed", () => window.dispatchEvent(new CustomEvent("warp-desktop-changed")));
         await native.event.listen("warp-error", (event) => showAppAlert(event.payload));
@@ -734,5 +752,21 @@ async function init() {
     $("#theme")?.addEventListener("change", () => applyTheme($("#theme").value, currentThemeColors(), $("#theme-css").value));
     for (const key of THEME_KEYS) $("#theme-" + key)?.addEventListener("input", () => applyTheme("custom", currentThemeColors(), $("#theme-css").value));
     $("#theme-css")?.addEventListener("input", () => applyTheme($("#theme").value, currentThemeColors(), $("#theme-css").value));
+}
+{
+    const motion = window.WarpMotion;
+    const showMotion = () => {
+        const reduced = !!motion?.reduced;
+        $("#motion").checked = !!motion?.on;
+        $("#motion").disabled = reduced;
+        $("#motion-note").hidden = !reduced;
+        $("#play-opening").disabled = reduced || !$("#motion").checked;
+    };
+    // Windows moving across the desktop are animated outside this page.
+    const tellDesktop = () => { native?.core?.invoke?.("set_motion", {on:!!motion?.on && !motion.reduced})?.catch?.(() => {}); };
+    showMotion(); tellDesktop();
+    window.matchMedia?.("(prefers-reduced-motion: reduce)").addEventListener?.("change", () => { showMotion(); tellDesktop(); });
+    $("#motion").addEventListener("change", () => { motion?.set($("#motion").checked); showMotion(); tellDesktop(); });
+    $("#play-opening").addEventListener("click", () => window.WarpOpening?.open());
 }
 init();

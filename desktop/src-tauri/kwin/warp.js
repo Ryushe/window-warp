@@ -46,16 +46,100 @@ var Warp = (function () {
         var endpoint = typeof WARP_CONTROL !== "undefined" ? WARP_CONTROL : WARP_APP;
         callDBus(endpoint.service, "/Control", "com.windowwarp.Control", "CenterPointer", endpoint.token, JSON.stringify(point));
     }
-    function windows() { return Array.prototype.slice.call(modern ? workspace.stackingOrder : workspace.clientList()); }
+    function windows() {
+        return Array.prototype.slice.call(modern ? workspace.stackingOrder : workspace.clientList()).filter(function(w) {
+            // Our own light on the desktop is not a window to anyone.
+            return !/^Window Warp (trail|portal)/.test(String(w.caption || ""));
+        });
+    }
     function identity(window) { return {id:String(window.internalId), pid:Number(window.pid || 0)}; }
     function live(target) {
         return windows().filter(function(w) {
             return !w.deleted && String(w.internalId) === target.id && Number(w.pid || 0) === target.pid;
         })[0];
     }
+    function desktop(value) {
+        if (typeof value === "number") return value > 0 ? {id:"kde-number:" + value, name:"Desktop " + value} : null;
+        if (typeof value === "string") return value ? {id:value, name:""} : null;
+        if (!value) return null;
+        var id = String(value.id || "");
+        return id ? {id:id, name:String(value.name || "")} : null;
+    }
+    function currentDesktop() {
+        var current = desktop(workspace.currentDesktop);
+        if (current && typeof workspace.currentDesktop === "number" && workspace.currentVirtualDesktop && workspace.currentVirtualDesktop.name)
+            current.name = String(workspace.currentVirtualDesktop.name);
+        return current;
+    }
+    function windowDesktops(window, current) {
+        if (window.onAllDesktops) return current ? [current] : [];
+        var values = Array.prototype.slice.call(window.desktops || []);
+        if (typeof workspace.currentDesktop === "number") {
+            values = values.map(function(value) {
+                var number = typeof value === "object" ? Number(value.x11DesktopNumber || 0) : Number(value);
+                if (number <= 0) return null;
+                return {id:"kde-number:" + number, name:typeof value === "object" && value.name ? String(value.name) : "Desktop " + number};
+            }).filter(function(value) { return value !== null; });
+            if (!values.length && Number(window.desktop) > 0) values = [desktop(Number(window.desktop))];
+            return values;
+        }
+        return values.map(desktop).filter(function(value) { return value !== null; });
+    }
+    // Each virtual desktop is its own workspace: shortcuts only see its windows.
+    function onCurrentDesktop(window) {
+        var current = currentDesktop();
+        if (!current || window.onAllDesktops) return true;
+        return windowDesktops(window, current).some(function(value) { return value.id === current.id; });
+    }
     function active() { return modern ? workspace.activeWindow : workspace.activeClient; }
     function outputFor(window, all) { return modern ? window.output : all.filter(function (s) { return s.id === window.screen; })[0]; }
-    function send(window, output) { workspace.sendClientToScreen(window, modern ? output : output.id); }
+    // KWin moves a Wayland window at once when only its position changes, but
+    // leaves an already queued configure (switching to the window queues one)
+    // with the old position. The client's reply then puts the window back.
+    var placed = null;
+    function near(a, b, keys) { return keys.every(function(key) { return Math.abs(a[key] - b[key]) <= 1; }); }
+    function keepPlacement() {
+        var held = placed;
+        if (!held || !held.rect || Date.now() > held.until) return;
+        var window = held.window, now = window.frameGeometry;
+        if (window.deleted || window.move || window.resize || near(now, held.rect, ["x","y"]) || !near(now, held.rect, ["width","height"])) return;
+        // Only undo a return to where Warp just moved it from.
+        if (!held.left.some(function(rect) { return near(now, rect, ["x","y","width","height"]); })) return;
+        if (++held.corrections <= 4) window.frameGeometry = copy(held.rect);
+    }
+    // Our animations recognize a window Warp is moving by this mark. It would
+    // otherwise only skip the closing animation, so it comes off again soon.
+    var marked = [];
+    var markTimer = new QTimer();
+    markTimer.interval = 1100;
+    markTimer.singleShot = true;
+    markTimer.timeout.connect(function() {
+        marked.forEach(function(window) { try { window.skipsCloseAnimation = false; } catch (error) {} });
+        marked = [];
+    });
+    function mark(window) {
+        if (window.skipsCloseAnimation === false) { window.skipsCloseAnimation = true; marked.push(window); }
+        if (marked.length) markTimer.start();
+    }
+    function leave(window) {
+        var now = Date.now();
+        mark(window);
+        if (!placed || placed.window !== window) {
+            // The earlier window may already be destroyed.
+            try { if (placed && placed.window.frameGeometryChanged) placed.window.frameGeometryChanged.disconnect(keepPlacement); } catch (error) {}
+            placed = {window:window, left:[], until:0};
+            if (window.frameGeometryChanged) window.frameGeometryChanged.connect(keepPlacement);
+        }
+        if (now > placed.until) placed.left = [];
+        placed.left.push(copy(window.frameGeometry));
+        placed.rect = null; placed.corrections = 0; placed.until = now + 1000;
+    }
+    function place(window, rect) {
+        leave(window);
+        window.frameGeometry = copy(rect);
+        placed.rect = copy(rect);
+    }
+    function send(window, output) { leave(window); workspace.sendClientToScreen(window, modern ? output : output.id); }
     function relative(rect, source, target) {
         var width = Math.min(target.width, Math.max(1, Math.round(rect.width / Math.max(1, source.width) * target.width)));
         var height = Math.min(target.height, Math.max(1, Math.round(rect.height / Math.max(1, source.height) * target.height)));
@@ -66,7 +150,7 @@ var Warp = (function () {
         };
     }
     function focus(window, keepDesktop) {
-        if (!keepDesktop && !window.onAllDesktops && window.desktops && window.desktops.length) {
+        if (!keepDesktop && !onCurrentDesktop(window) && window.desktops && window.desktops.length) {
             if (modern) workspace.currentDesktop = window.desktops[0];
             else workspace.currentVirtualDesktop = window.desktops[0];
         }
@@ -95,7 +179,7 @@ var Warp = (function () {
         var target = identity(window);
         restoreFloating(target, window, function(window) {
             send(window, output);
-            window.frameGeometry = copy(rect);
+            place(window, rect);
             awaitPlacement(target, placement({horizontal:false, vertical:false}, window, output, rect), done, accepted);
         }, done, rect);
     }
@@ -104,18 +188,19 @@ var Warp = (function () {
         return !window.deleted && !window.dock && !window.desktopWindow &&
             identifiers.some(function(match) { return match && (String(window.resourceClass).toLowerCase() === match.toLowerCase() || String(window.desktopFileName).toLowerCase() === match.toLowerCase()); });
     }
+    function shortcutWindows(binding) {
+        return windows().filter(function(w) { return matches(w, binding) && onCurrentDesktop(w); });
+    }
     function moveRelative(window, from, to) {
         var rect = relative(copy(window.frameGeometry), area(from), area(to));
         send(window, to);
-        window.frameGeometry = rect;
+        place(window, rect);
         return rect;
     }
     function pullApp(binding, all, holdPointer, selected, previous, state, configuration, done) {
         var current = previous;
-        var candidates = windows().filter(function (w) { return matches(w, binding); });
-        var window = selected || (candidates.indexOf(current) >= 0 ? current : candidates[candidates.length - 1]);
-        if (selected && candidates.indexOf(selected) < 0) throw new Error("The selected window no longer matches this app.");
-        if (!window) { done("No matching app window is open."); return; }
+        var window = selected;
+        if (!matches(window, binding)) throw new Error("The selected window no longer matches this app.");
         var wasActive = window === current;
         if (!wasActive && current) previousWindows[binding.shortcut] = identity(current);
         var mainIndex = configuration.mainMonitor ? Math.min(configuration.mainMonitor - 1, all.length - 1) : 0;
@@ -146,7 +231,7 @@ var Warp = (function () {
         }
         if (wasActive && binding.mainMonitorAction === "focus-last") {
             var previous = previousWindows[binding.shortcut] && live(previousWindows[binding.shortcut]);
-            if (previous) focus(previous);
+            if (previous && onCurrentDesktop(previous)) focus(previous);
             done();
             return;
         }
@@ -224,6 +309,7 @@ var Warp = (function () {
         awaitState(target, function() { return true; }, callback, done);
     }
     function restoreFloating(target, window, callback, done, desiredRect) {
+        leave(window);
         window.fullScreen = false;
         window.setMaximize(false, false);
         // A same-size Wayland restore may need a resize configure before its
@@ -271,23 +357,25 @@ var Warp = (function () {
             var state = {horizontal:saved.maximizedHorizontal, vertical:saved.maximizedVertical, fullscreen:saved.fullscreen};
             job.result = requested;
             existing.minimized = false;
-            function placed() {
+            function applyState() {
                 existing.setMaximize(state.vertical, state.horizontal);
                 existing.fullScreen = saved.fullscreen;
                 awaitPlacement(job.target, placement(state, existing, output, requested), done, function() { existing.minimized = saved.minimized; });
             }
             if (state.horizontal && state.vertical && !saved.fullscreen) {
-                existing.fullScreen = false; send(existing, output); placed();
+                existing.fullScreen = false; send(existing, output); applyState();
             } else restoreFloating(job.target, existing, function(window) {
-                send(window, output); window.frameGeometry = copy(requested); placed();
+                send(window, output); place(window, requested); applyState();
             }, done, requested);
             return;
         }
         if (job.action === "pull") {
-            while (history.length) {
-                var previous = history.pop();
-                var existing = live(previous.target);
-                if (!existing) continue;
+            history = history.filter(function(entry) { return !!live(entry.target); });
+            for (var i = history.length - 1; i >= 0; i--) {
+                var existing = live(history[i].target);
+                // Leave windows pushed on other desktops for a pull made there.
+                if (!onCurrentDesktop(existing)) continue;
+                var previous = history.splice(i, 1)[0];
                 var output = all.filter(function(s) { return s.name === previous.output; })[0] || outputFor(existing, all) || all[0];
                 existing.minimized = false;
                 if (previous.horizontal && previous.vertical && !previous.fullscreen) {
@@ -304,7 +392,7 @@ var Warp = (function () {
                 }
                 restoreFloating(previous.target, existing, function(existing) {
                     send(existing, output);
-                    existing.frameGeometry = relative(previous.rect, previous.area, area(output));
+                    place(existing, relative(previous.rect, previous.area, area(output)));
                     existing.setMaximize(previous.vertical, previous.horizontal);
                     existing.fullScreen = previous.fullscreen;
                     focus(existing);
@@ -319,9 +407,9 @@ var Warp = (function () {
             var previous = job.previous ? live(job.previous) : null;
             var selected = job.selected ? live(job.selected) : null;
             if (job.selected && !selected) { done("The selected window closed or changed identity."); return; }
-            var candidates = windows().filter(function(w) { return matches(w, job.binding); });
+            var candidates = shortcutWindows(job.binding);
             var selected = selected || (candidates.indexOf(previous) >= 0 ? previous : candidates[candidates.length - 1]);
-            if (!selected) { done("No matching app window is open."); return; }
+            if (!selected) { done("No matching app window is open on this desktop."); return; }
             var target = identity(selected);
             withWindowState(target, function(window, state) {
                 pullApp(job.binding, screens(), job.pointer, window,
@@ -352,7 +440,7 @@ var Warp = (function () {
                         if (saved) {
                             var originalOutput = screens().filter(function(output) { return output.name === saved.output; })[0];
                             if (originalOutput) send(window, originalOutput);
-                            window.frameGeometry = copy(saved.rect);
+                            place(window, saved.rect);
                         }
                         awaitPlacement(job.target, {horizontal:false, vertical:false, fullscreen:false,
                             output:originalOutput ? originalOutput.name : null, rect:saved ? saved.rect : null}, done);
@@ -389,7 +477,7 @@ var Warp = (function () {
             // Sending preserves maximize/fullscreen state. Only floating
             // placement needs explicit scaling across outputs.
             if (!state.horizontal && !state.vertical && !window.fullScreen) {
-                window.frameGeometry = relative(original, source, area(all[next]));
+                place(window, relative(original, source, area(all[next])));
             }
             var expectedRect = !state.horizontal && !state.vertical ? relative(original, source, area(all[next])) : null;
             awaitPlacement(job.target, placement(state, window, all[next], expectedRect), done, function() {
@@ -435,7 +523,7 @@ var Warp = (function () {
         if (binding.windowsMatch && !(binding.appMatches || []).length && (binding.action === "pull-app" || binding.action === "focus-app")) {
             throw new Error("Windows window-match rules cannot run on KDE. Adapt the binding to a KDE app identifier first.");
         }
-        if (["toggle-pause", "open-editor", "open-workspaces", "update-workspace"].indexOf(binding.action) >= 0) {
+        if (["toggle-pause", "open-editor", "open-workspaces", "update-workspace", "sync-browser"].indexOf(binding.action) >= 0) {
             callDBus(WARP_APP.service, "/Control", "com.windowwarp.Control", "Action", WARP_APP.token, binding.action);
             return;
         }
@@ -463,13 +551,11 @@ var Warp = (function () {
             return;
         }
         if (binding.action === "focus-app") {
-            var candidates = windows().filter(function (w) {
-                return matches(w, binding);
-            });
+            var candidates = shortcutWindows(binding);
             // Stable order lets repeated presses cycle through every instance.
             candidates.sort(function (a, b) { return String(a.internalId).localeCompare(String(b.internalId)); });
             if (candidates.length) focus(candidates[(candidates.indexOf(window) + 1) % candidates.length]);
-            if (completion) completion(candidates.length ? null : "No matching app window is open.");
+            if (completion) completion(candidates.length ? null : "No matching app window is open on this desktop.");
             else if (!candidates.length) print("Window Warp: no open window for " + binding.appMatch);
             return;
         }
@@ -485,6 +571,7 @@ var Warp = (function () {
         if (activeJob && activeJob.generation !== undefined) activeJob.cancel();
     }
     return {windows: windows, screens: screens, area: area, outputFor: outputFor, focus: focus,
+        currentDesktop: currentDesktop, windowDesktops: windowDesktops,
         send: send, relative: relative, copy: copy, tile: tile, run: run, active: active,
         configureSession: configureSession,
         restore: function(window, saved, completion, deadline) { queueGeometry("restore-workspace", window,

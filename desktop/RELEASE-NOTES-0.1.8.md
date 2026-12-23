@@ -19,7 +19,16 @@ shortcut editor groups monitor behavior controls and hides second-monitor
 placement when the selected behavior does not use it.
 
 Workspaces remain specific to the platform on which they were captured.
-Transferring them between Windows and KDE is planned for later. The Debian
-package targets Linux Mint 22.2 amd64 with KDE Plasma 5 on Wayland and KWin
-`4:5.27.11-0ubuntu3`; it is not a universal Linux package. Microsoft Store
-availability follows certification.
+Transferring them between Windows and KDE is planned for later.
+
+## Windows
+
+Microsoft Store availability follows certification.
+
+## KDE Plasma (Linux)
+
+- **Linux Mint 22.2, amd64:** the Debian package targets KDE Plasma 5 on
+  Wayland with KWin `4:5.27.11-0ubuntu3`. It is not a universal Linux package
+  and does not provide an integration for Mint's Cinnamon desktop.
+- **Arch Linux, x86_64:** the package was built against KWin `6.8.2-2`;
+  rebuild it for a different KWin version.

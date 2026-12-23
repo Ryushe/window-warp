@@ -1,7 +1,20 @@
-/* Workspace edits are drafts until Save succeeds. Captures never auto-save. */
+/* Workspace edits are drafts until Save succeeds. Unambiguous hotkey captures can sync directly. */
 (() => {
     const select = selector => document.querySelector(selector);
     const native = window.__TAURI__;
+    const browserCaptureNotes = [
+        "Enable browser tab restore and choose its profile or default, then save this workspace. Choose it as the current sync destination in the extension to add its tabs. Firefox users can instead choose a saved window here.",
+        "Firefox tabs could not be matched unambiguously. Review the profile and enter tabs manually.",
+        "Firefox tabs could not be matched unambiguously."
+    ];
+    const clearBrowserCaptureNote = item => {
+        const text = item.captureNote || "";
+        for (const prefix of browserCaptureNotes) {
+            if (!text.startsWith(prefix)) continue;
+            const rest = text.slice(prefix.length);
+            if (!rest || rest.startsWith(" ")) { item.captureNote = rest.trimStart(); return; }
+        }
+    };
     let store = null;
     let draft = null;
     let selected = [];
@@ -34,13 +47,17 @@
     let pendingDraftAction = null;
     let pendingDraftCancel = null;
     let replacingSaved = false;
+    let draftNoticeId = null;
     let currentCapture = null;
     let latestCaptureId = 0;
-    let queuedWorkspaceRequest = null;
+    let queuedWorkspaceRequests = [];
+    let queuedBrowserSync = null;
+    const queuedEditRequests = [];
     let browserUpdatePending = false;
     let browserUpdateSequence = 0;
     let browserUpdateUnknown = false;
     const browserUpdatedIds = new Set();
+    const deletedWorkspaceIds = new Set();
     let ignoredBrowserTabs = new Set();
     let browserBridgeStatus = null;
     let bridgeStatusRequest = 0;
@@ -57,6 +74,12 @@
     const pendingSavedTabRefreshes = new Map();
     const clone = value => JSON.parse(JSON.stringify(value));
     const errorText = error => String(error?.message || error).replace(/^Error:\s*/i, "");
+    const finishShortcutNotice = (id, phase, message) => {
+        if (id) {
+            native.core.invoke("finish_sync_notice", {id, phase, message:message.slice(0, 200)}).catch(() => {});
+        }
+    };
+    const shortSyncName = name => { const chars=Array.from(name); return chars.length > 48 ? `${chars.slice(0,47).join("")}…` : name; };
     const profilePathKey = path => {
         const normalized = String(path || "").replace(/\\/g, "/").replace(/\/+$/, "");
         return /^[a-z]:\//i.test(normalized) || normalized.startsWith("//") ? normalized.toLowerCase() : normalized;
@@ -448,8 +471,11 @@
     function editSavedWorkspace(id) {
         const profile = store?.profiles.find(item => item.id === id);
         if (!profile) { inlineStatus("#workspace-status", "That workspace is no longer available.", true); return; }
+        const interruptedSync = !!currentCapture?.autoCandidate;
+        if (interruptedSync) finishShortcutNotice(currentCapture.noticeId, "review", "Finish editing before syncing the workspace.");
         currentCapture = null;
         openDraft(clone(profile), id);
+        if (interruptedSync) inlineStatus("#workspace-editor-status", "Workspace sync was not saved because an edit is in progress. Finish it and try again.", true);
     }
     function requestWorkspaceEdit(card, profile) {
         if (!draft) { editSavedWorkspace(profile.id); return; }
@@ -507,9 +533,13 @@
             if (saveAfterCapture && draft && ![...draftCaptures].some(job => job.profile === draft)) {
                 saveAfterCapture = false;
                 saveWorkspace();
-            } else if (queuedWorkspaceRequest) {
-                const request = queuedWorkspaceRequest;
-                queuedWorkspaceRequest = null;
+            } else if (queuedWorkspaceRequests.length) {
+                receiveWorkspaceRequest(queuedWorkspaceRequests.shift());
+            } else if (queuedEditRequests.length) {
+                receiveWorkspaceRequest(queuedEditRequests.shift());
+            } else if (queuedBrowserSync) {
+                const request = queuedBrowserSync;
+                queuedBrowserSync = null;
                 receiveWorkspaceRequest(request);
             } else if (pendingTabRefresh && draft) {
                 pendingTabRefresh = false;
@@ -563,25 +593,6 @@
         workspaceLocations = new Map((result || []).map(entry => [entry.workspaceId, entry.locations]));
         markWorkspaceLocations();
     }
-    async function browserSources(profile, waitForIdle = false) {
-        const result = await native.core.invoke("workspace_locations", {profile:clone(profile), resolveBrowsers:true, waitForIdle});
-        if (result[0]?.failure) throw new Error(tabFailureMessage(result[0].failure));
-        return (result[0]?.locations || []).filter(location => location.browserCount > 0);
-    }
-    function showSourceMenu(menu, sources, choose) {
-        closeWindowList();
-        menu.replaceChildren();
-        const label = document.createElement("p"); label.textContent = "Update URLs from"; menu.append(label);
-        for (const source of sources) {
-            const button = document.createElement("button"); button.type = "button";
-            const title = source.browserTitles?.[0];
-            button.textContent = `${source.name}${title ? ` · ${title.slice(0, 90)}` : ""}${source.ambiguous ? " · multiple windows" : ""}`;
-            button.addEventListener("click", () => { menu.hidden = true; choose(source); });
-            menu.append(button);
-        }
-        menu.hidden = false;
-        menu.querySelector("button")?.focus();
-    }
     function savedWorkspaceCard(id) {
         return [...select("#workspace-list").querySelectorAll(".workspace-card")].find(card => card.dataset.workspaceId === id);
     }
@@ -589,13 +600,14 @@
         const status = savedWorkspaceCard(id)?.querySelector(".workspace-card-status");
         if (status) setStatus(status, message, error);
     }
-    async function applySavedTabs(profile, source) {
+    async function applySavedTabs(profile) {
         savedTabStatus(profile.id, "Waiting for the browser extension…");
-        const result = await native.core.invoke("update_saved_workspace_tabs", {workspaceId:profile.id, desktopId:source?.id || null});
+        const result = await native.core.invoke("update_saved_workspace_tabs", {workspaceId:profile.id, desktopId:null});
         store = result.store;
         render();
-        const message = tabUpdateMessage(result.updated, result.unmatched, source?.name, result.failure);
+        const message = tabUpdateMessage(result.updated, result.unmatched, result.failure);
         savedTabStatus(profile.id, result.updated ? `Saved: ${message}` : message, !result.updated);
+        if (result.updated) window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`${profile.name}: ${message}`}}));
     }
     function refreshSavedTabs(profile) {
         const run = async action => {
@@ -607,15 +619,7 @@
             catch (error) { savedTabStatus(profile.id, errorText(error), true); }
             finally { pendingSavedTabRefreshes.delete(profile.id); finish(); controls(); }
         };
-        savedTabStatus(profile.id, "Finding browser windows…");
-        run(async () => {
-            const sources = await browserSources(profile, true);
-            if (sources.length > 1) {
-                savedTabStatus(profile.id, "");
-                const current = savedWorkspaceCard(profile.id);
-                if (current) showSourceMenu(current.querySelector(".workspace-source-menu"), sources, source => run(() => applySavedTabs(profile, source)));
-            } else await applySavedTabs(profile, sources[0]);
-        });
+        run(() => applySavedTabs(profile));
     }
     function render() {
         const available = new Set(store.profiles.map(profile => profile.id));
@@ -723,6 +727,7 @@
                 browserUpdatePending = false;
                 browserUpdateUnknown = false;
                 browserUpdatedIds.clear();
+                deletedWorkspaceIds.clear();
             }
         }
     }
@@ -817,6 +822,7 @@
             if (index < 0 || job.edited.has(item) || !isBrowserItem(item)) continue;
             const saved = enriched?.items.find(candidate => candidate.window.id && candidate.window.id === item.window.id && candidate.window.pid === item.window.pid)
                 || (!item.window.id ? enriched?.items[originalIndex] : null);
+            if (saved?.captureNote && !item.captureNote) item.captureNote = saved.captureNote;
             if (saved?.browser?.tabs?.length && browserSetters[index]?.(saved.browser)) continue;
             if (selected[index]) missing = true;
             browserMissingSetters[index]?.();
@@ -843,6 +849,7 @@
         }
     }
     function openDraft(profile, id = "", replaceSaved = false) {
+        draftNoticeId = null;
         if (selectingWorkspaceItems) clearWorkspaceSelection();
         closeWindowList();
         draftCaptures.clear(); saveAfterCapture = false;
@@ -1022,6 +1029,12 @@
                 fragment.querySelector(".browser-advanced").hidden = false;
                 const reviewTabs = fragment.querySelector(".review-browser-tabs");
                 const browserSettings = fragment.querySelector(".browser-settings");
+                const showBrowserNote = () => {
+                    clearBrowserCaptureNote(item);
+                    note.textContent = item.captureNote || "";
+                    note.hidden = !item.captureNote;
+                    reviewTabs.hidden = !item.captureNote && !!browser.tabs.length;
+                };
                 browserSettings.addEventListener("input", () => markCapturedBrowserEdited(item));
                 browserSettings.addEventListener("change", () => markCapturedBrowserEdited(item));
                 browserSettings.addEventListener("click", event => { if (event.target.closest?.("button")) markCapturedBrowserEdited(item); });
@@ -1035,7 +1048,7 @@
                 fragment.querySelector(".browser-summary").textContent = `${browserName} profile and tabs`;
                 fragment.querySelector(".browser-restore-label").textContent = `Restore this ${browserName} profile and its tabs`;
                 fragment.querySelector(".browser-profile-label").textContent = `${browserName} profile`;
-                fragment.querySelector(".browser-restore-hint").textContent = firefox ? "Firefox reuses a window when its URLs match; otherwise it opens a new one. The selected tab is focused when possible." : "Existing browser windows are reused without changing their tabs. The selected tab is focused when possible.";
+                fragment.querySelector(".browser-restore-hint").textContent = firefox ? "Firefox opens saved tabs in a new window unless this workspace already has an associated window. Existing windows keep their current tabs; check the selected tab." : "Existing browser windows are reused without changing their tabs. Check the selected tab after opening.";
                 fragment.querySelector(".workspace-browser-hint").textContent = firefox ? "Firefox can use its saved session without an extension; it may be out of date. A connected extension can provide newer tabs." : "For current Chrome or Chromium tabs, install and connect the browser extension. Review captured tabs before saving.";
                 fragment.querySelector(".find-browser-tabs").hidden = !firefox;
                 const restoreBrowser = fragment.querySelector(".restore-browser");
@@ -1101,20 +1114,20 @@
                     }
                     item.browser = browser; restoreBrowser.checked = true; ignoredBrowserTabs.delete(index);
                     tabsInput.value = browser.tabs.map(tab => tab.url).join("\n");
-                    item.captureNote = ""; note.textContent = ""; note.hidden = true;
-                    reviewTabs.hidden = true; refreshBrowserGuide(); showTabCount(); renderComparison();
+                    showBrowserNote(); refreshBrowserGuide(); showTabCount(); renderComparison();
                     return true;
                 };
                 browserSetters[index] = applyCurrentTabs;
                 browserMissingSetters[index] = () => {
-                    note.textContent = browser.tabs.length ? "Current tabs couldn't be matched. Saved tabs were kept." : "Current tabs couldn't be matched for this window.";
+                    note.textContent = item.captureNote || (browser.tabs.length ? "Current tabs couldn't be matched. Saved tabs were kept." : "Enable browser tab restore, choose its profile or default, and save the workspace. Then choose it as the current sync destination in the extension.");
                     note.hidden = false; reviewTabs.hidden = false;
                 };
                 const useCurrentTabs = () => {
                     window.WarpErrorTimer.set(currentStatus, "Getting current tabs…");
                     perform(async () => {
-                        const current = await native.core.invoke("current_browser_tabs", {windowId:item.window.id, pid:item.window.pid});
-                        if (!applyCurrentTabs(current)) throw new Error("No connected browser window matched. Use Update browser tabs to choose a desktop, or choose a window below.");
+                        const result = await native.core.invoke("current_workspace_tabs", {profile:clone(draft), desktopId:null});
+                        const current = result.updates.find(update => update.index === index)?.browser;
+                        if (!applyCurrentTabs(current)) throw new Error(tabFailureMessage(result.failure));
                         editedBrowserUrls.delete(item);
                         window.WarpErrorTimer.set(currentStatus, "Current tabs added. Save the workspace to keep them.");
                     }, error => window.WarpErrorTimer.set(currentStatus, errorText(error), {error:true}));
@@ -1160,9 +1173,7 @@
                         item.browser = browser; restoreBrowser.checked = true; ignoredBrowserTabs.delete(index);
                         showTabCount();
                         tabsInput.value = browser.tabs.map(tab => tab.url).join("\n");
-                        item.captureNote = "";
-                        note.textContent = ""; note.hidden = true;
-                        reviewTabs.hidden = true; refreshBrowserGuide(); renderComparison();
+                        showBrowserNote(); refreshBrowserGuide(); renderComparison();
                         window.WarpErrorTimer.set(sessionStatus, "Tabs added to this draft. Review them before saving.");
                     };
                     if (editedBrowserUrls.has(item)) confirmTabUpdate(useSession);
@@ -1211,9 +1222,9 @@
                             else if (focused) { invalidFocusedTabs.delete(item); browser.activeTab = focused; }
                             else invalidFocusedTabs.add(item);
                             showTabCount();
-                            if (browser.tabs.length) { item.captureNote = ""; note.textContent = ""; note.hidden = true; }
-                            else { note.textContent = `No ${browserName} URLs are saved for this window.`; note.hidden = false; }
-                            reviewTabs.hidden = !!browser.tabs.length; refreshBrowserGuide();
+                            if (browser.tabs.length) showBrowserNote();
+                            else { note.textContent = item.captureNote || `No ${browserName} URLs are saved for this window.`; note.hidden = false; reviewTabs.hidden = false; }
+                            refreshBrowserGuide();
                         } else if (field === "activeTab") {
                             const selected = Number(input.value);
                             if (selected >= 1 && selected <= browser.tabs.length) { browser.activeTab = selected; invalidFocusedTabs.delete(item); showFocusedTab(); }
@@ -1384,11 +1395,13 @@
     });
     function tabFailureMessage(failure) {
         if (failure === "extensionDidNotRespond") return "The browser extension didn't respond. Open it in the profile for this window, then try again. Saved URLs were kept.";
-        return "The connected extension couldn't identify this window. Check that it's connected in the same browser profile. Saved URLs were kept.";
+        if (failure === "otherLiveWriter") return "Another browser has live updates for this window. Turn those updates off, then try again. Saved URLs were kept.";
+        return "No unique linked browser window was found. Choose this workspace as the current sync destination in the extension, or sync directly from the desired browser window. Saved URLs were kept.";
     }
-    function tabUpdateMessage(updated, unmatched, source, failure) {
+    function tabUpdateMessage(updated, unmatched, failure) {
         if (!updated) return tabFailureMessage(failure);
-        return `${updated} ${updated === 1 ? "window" : "windows"} updated${source ? ` from ${source}` : ""}.${unmatched ? ` ${unmatched} couldn't be matched; saved URLs were kept.` : ""}`;
+        const skipped = failure === "otherLiveWriter" ? " Turn off live updates in the other browser, then retry the remaining windows." : "";
+        return `${updated} ${updated === 1 ? "window" : "windows"} updated from linked browsers.${unmatched ? ` ${unmatched} couldn't be matched; saved URLs were kept.${skipped}` : ""}`;
     }
     function confirmTabUpdate(action) {
         pendingTabUpdate = action;
@@ -1406,34 +1419,28 @@
         if (!confirmed && draft.items.some((item, index) => eligible(item, index) && editedBrowserUrls.has(item))) { confirmTabUpdate(() => refreshDraftTabs(indices, true)); return; }
         draft.items.forEach((item, index) => { if (eligible(item, index)) markCapturedBrowserEdited(item); });
         const targetDraft = draft;
-        inlineStatus("#workspace-tabs-status", "Finding browser windows…");
-        const apply = async source => {
+        const apply = async () => {
             if (draft !== targetDraft) return;
             inlineStatus("#workspace-tabs-status", "Getting current URLs…");
-            const result = await native.core.invoke("current_workspace_tabs", {profile:clone(draft), desktopId:source?.id || null});
+            const result = await native.core.invoke("current_workspace_tabs", {profile:clone(draft), desktopId:null});
             let updated = 0;
             const matched = new Set();
             for (const update of result.updates) {
                 if (eligible(draft.items[update.index], update.index) && browserSetters[update.index]?.(update.browser)) { updated++; matched.add(update.index); editedBrowserUrls.delete(draft.items[update.index]); }
             }
             draft.items.forEach((item, index) => { if (eligible(item, index) && !matched.has(index)) browserMissingSetters[index]?.(); });
-            const message = tabUpdateMessage(updated, total - updated, source?.name, result.failure);
+            const message = tabUpdateMessage(updated, total - updated, result.failure);
             inlineStatus("#workspace-tabs-status", message, !updated);
             await refreshBridgeStatus();
         };
         const report = error => { inlineStatus("#workspace-tabs-status", String(error), true); };
-        perform(async () => {
-            const sources = await browserSources(targetDraft);
-            if (sources.length > 1) {
-                if (indices) { inlineStatus("#workspace-tabs-status", "Choose a desktop to update URLs."); return; }
-                inlineStatus("#workspace-tabs-status", "");
-                showSourceMenu(select("#workspace-draft-sources"), sources, source => perform(() => apply(source), report));
-            } else await apply(sources[0]);
-        }, report);
+        perform(apply, report);
     }
     function finishHotkeyChoice(mode, targetId = null, focus = true) {
         if (!pendingCapture) return;
         const capture = pendingCapture;
+        const noticeId = currentCapture?.noticeId;
+        if (mode === "new") finishShortcutNotice(currentCapture?.noticeId, "review", "Name and save the new workspace in Window Warp.");
         const target = store.profiles.find(p => p.id === (targetId ?? select("#workspace-hotkey-target").value));
         if (mode !== "new" && !target) { inlineStatus("#workspace-hotkey-status", "Select a workspace to update.", true); return; }
         if (mode !== "new" && pendingSavedTabRefreshes.has(target.id)) { inlineStatus("#workspace-hotkey-status", "Updating URLs for this workspace. Try again when it finishes.", true); return; }
@@ -1444,6 +1451,7 @@
             if (target && mode === "update") profile.name = target.name;
             if (mode === "update") keepKnownBrowserTabs(profile, target);
             openDraft(profile, mode === "new" ? "" : target.id, mode !== "new");
+            if (mode !== "new") draftNoticeId = noticeId;
             currentCapture.draftJob = beginDraftCapture(profile, currentCapture.id);
             if (focus) focusWhenReady(() => { if (workspaceSurface === "editor") select("#workspace-name").focus(); });
             return;
@@ -1454,6 +1462,7 @@
         pendingCapture = null;
         select("#workspace-hotkey-choice").hidden = true;
         openDraft(profile, mode === "new" ? "" : target.id, mode !== "new");
+        if (mode !== "new") draftNoticeId = noticeId;
         currentCapture = null;
         if (mode === "urls") {
             pendingTabRefresh = true;
@@ -1546,8 +1555,8 @@
     windowListButton.addEventListener("keydown", dismissWindowList);
     addWindowMenu.addEventListener("keydown", dismissWindowList);
     addWindowButton.addEventListener("keydown", dismissWindowList);
-    select("#workspace-hotkey-cancel").addEventListener("click", () => { pendingCapture = null; currentCapture = null; displayWorkspaceSurface("library"); select("#capture-workspace").focus({preventScroll:true}); });
-    select("#workspace-capture-cancel").addEventListener("click", () => { pendingCapture = null; currentCapture = null; select("#workspace-capture-pending").hidden = true; displayWorkspaceSurface(draft ? "editor" : "library"); });
+    select("#workspace-hotkey-cancel").addEventListener("click", () => { finishShortcutNotice(currentCapture?.noticeId, "review", "Workspace sync canceled."); pendingCapture = null; currentCapture = null; displayWorkspaceSurface("library"); select("#capture-workspace").focus({preventScroll:true}); });
+    select("#workspace-capture-cancel").addEventListener("click", () => { finishShortcutNotice(currentCapture?.noticeId, "review", "Workspace sync canceled."); pendingCapture = null; currentCapture = null; select("#workspace-capture-pending").hidden = true; displayWorkspaceSurface(draft ? "editor" : "library"); });
     function capture(id = "", confirmed = false) {
         if (draft && !confirmed) { replaceDraft(() => capture(id, true)); return; }
         currentCapture = null;
@@ -1595,6 +1604,7 @@
             const choice = card.querySelector(".workspace-open-choice"); choice.hidden = true;
             const status = card.querySelector(".workspace-card-status");
             setStatus(status, decision?.action === "move" ? "Moving…" : "Checking…");
+            let flight = null;
             try {
                 if (decision?.action === "go") {
                     await native.core.invoke("workspace_go_to_desktop", {workspaceId:profile.id, desktopId:decision.id});
@@ -1610,6 +1620,7 @@
                 }
                 select("#cancel-restore").hidden = false;
                 status.textContent = "Opening…";
+                flight = window.WarpFlight?.watch(profile.id, status);
                 const results = await native.core.invoke("restore_workspace", {id:profile.id});
                 results.filter(result => !result.restored || result.warning).forEach(result => {
                     const row = document.createElement("p");
@@ -1620,7 +1631,7 @@
                 });
                 setStatus(status, `Opened ${results.filter(r => r.restored).length} of ${profile.items.length} windows.${results.some(r => r.warning || !r.restored) ? " See details below." : ""}`, results.some(r => !r.restored));
                 await refreshWorkspaceLocations();
-            } finally { select("#cancel-restore").hidden = true; }
+            } finally { flight?.end(); select("#cancel-restore").hidden = true; }
         }, error => setStatus(card.querySelector(".workspace-card-status"), error, true));
     }
     function saveWorkspace(onSaved = null) {
@@ -1646,10 +1657,13 @@
         inlineStatus("#workspace-save-status", "Saving workspace…");
         perform(async () => {
             const draftChanged = () => editingId && (browserUpdateUnknown || browserUpdatedIds.has(editingId));
-            if (browserUpdatePending && draftChanged()) throw new Error("Browser URLs changed while this draft was open. Cancel and reopen the workspace to avoid overwriting them.");
+            const changedMessage = () => deletedWorkspaceIds.has(editingId)
+                ? "This workspace was deleted while the draft was open. Cancel and reopen the workspace list before saving."
+                : "Browser URLs changed while this draft was open. Cancel and reopen the workspace to avoid overwriting them.";
+            if (browserUpdatePending && draftChanged()) throw new Error(changedMessage());
             if (browserUpdatePending) {
                 await refreshPendingWorkspaceStore();
-                if (browserUpdatePending && draftChanged()) throw new Error("Browser URLs changed while this draft was open. Cancel and reopen the workspace to avoid overwriting them.");
+                if (browserUpdatePending && draftChanged()) throw new Error(changedMessage());
             }
             const profile = clone(draft);
             profile.name = select("#workspace-name").value.trim();
@@ -1664,6 +1678,11 @@
                 profile.id = editingId; next.profiles[index] = profile;
             } else next.profiles.push(profile);
             await persist(next);
+            if (editingId && replacingSaved) {
+                finishShortcutNotice(draftNoticeId, "success", `Workspace synced: ${shortSyncName(profile.name)}.`);
+                window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`Synced workspace ${profile.name}.`}}));
+            }
+            draftNoticeId = null;
             draft = null;
             pendingDraftAction = null;
             select("#workspace-recapture").hidden = true;
@@ -1673,7 +1692,7 @@
             if (savedCard) { const status = savedCard.querySelector(".workspace-card-status"); status.hidden = false; status.textContent = "Saved."; }
             const action = afterSaveAction; afterSaveAction = null;
             if (action) { savedId = null; action(); }
-        }, error => { afterSaveAction = null; inlineStatus("#workspace-save-status", String(error), true); }).then(() => {
+        }, error => { afterSaveAction = null; finishShortcutNotice(draftNoticeId, "error", "Couldn’t save the workspace. Check Window Warp for details."); inlineStatus("#workspace-save-status", String(error), true); }).then(() => {
             if (savedId) focusWhenReady(() => (savedWorkspaceCard(savedId)?.querySelector(".workspace-preview-toggle") || select("#capture-workspace")).focus());
         });
     }
@@ -1688,7 +1707,7 @@
     });
     select("#workspace-replace-cancel").addEventListener("click", () => { select("#workspace-replace-saved").hidden = true; });
     select("#workspace-replace-confirm").addEventListener("click", () => { select("#workspace-replace-saved").hidden = true; saveWorkspace(); });
-    select("#discard-workspace").addEventListener("click", () => { draft = null; draftCaptures.clear(); saveAfterCapture = false; afterSaveAction = null; currentCapture = null; pendingCapture = null; pendingDraftAction = null; select("#workspace-tabs-loading").hidden = true; select("#workspace-recapture").hidden = true; displayWorkspaceSurface("library"); controls(); refreshBrowserUpdate(); select("#capture-workspace").focus({preventScroll:true}); });
+    select("#discard-workspace").addEventListener("click", () => { draft = null; draftNoticeId = null; draftCaptures.clear(); saveAfterCapture = false; afterSaveAction = null; currentCapture = null; pendingCapture = null; pendingDraftAction = null; select("#workspace-tabs-loading").hidden = true; select("#workspace-recapture").hidden = true; displayWorkspaceSurface("library"); controls(); refreshBrowserUpdate(); select("#capture-workspace").focus({preventScroll:true}); });
     select("#workspace-keep-draft").addEventListener("click", () => { const cancel = pendingDraftCancel; pendingDraftAction = null; pendingDraftCancel = null; select("#workspace-recapture").hidden = true; cancel?.(); if (draft) { displayWorkspaceSurface("editor"); select("#workspace-name").focus(); } });
     select("#workspace-recapture-confirm").addEventListener("click", () => {
         const action = pendingDraftAction;
@@ -1725,6 +1744,7 @@
         showPage("settings");
     });
     function showCaptureChoices() {
+        finishShortcutNotice(currentCapture?.noticeId, "review", "Choose a workspace to review in Window Warp.");
         select("#workspace-capture-pending").hidden = true;
         const picker = select("#workspace-hotkey-target");
         picker.replaceChildren();
@@ -1737,12 +1757,39 @@
         select("#workspace-hotkey-choice").scrollIntoView?.({block:"start"});
         focusWhenReady(() => { if (workspaceSurface === "choice") select("#workspace-hotkey-new").focus({preventScroll:true}); });
     }
+    function exactCapturedWorkspace(capture) {
+        if (!capture?.items?.length) return null;
+        const candidates = (store?.profiles || []).flatMap(profile => {
+            if (profile.platform !== capture.platform || profile.items.length !== capture.items.length) return [];
+            const used = new Set(), matches = [];
+            for (const item of profile.items) {
+                const possible = capture.items.map((current, index) => samePhysicalWindow(item, current) ? index : -1).filter(index => index >= 0 && !used.has(index));
+                if (possible.length !== 1) return [];
+                used.add(possible[0]); matches.push(possible[0]);
+            }
+            return [{profile, matches}];
+        });
+        return candidates.length === 1 ? candidates[0] : null;
+    }
     function receiveWorkspaceRequest(request) {
         showPage("workspaces");
         if (request.action === "open-workspaces" && request.capturing) inlineStatus("#workspace-status", "Capturing…");
         else if (["update-workspace", "workspace-capture-failed"].includes(request.action)) inlineStatus("#workspace-status", "");
         if (working) {
-            if (["update-workspace", "workspace-capture-failed"].includes(request.action) && (!queuedWorkspaceRequest || (request.captureId || 0) >= (queuedWorkspaceRequest.captureId || 0))) queuedWorkspaceRequest = request;
+            if (request.action === "sync-browser") {
+                queuedBrowserSync = request;
+                inlineStatus("#workspace-status", "Browser sync will start after the current operation finishes.");
+            }
+            if (["edit-workspace", "edit-saved-browser"].includes(request.action)) {
+                queuedEditRequests.push(request);
+                inlineStatus("#workspace-status", "Opening the editor after the current operation finishes.");
+            }
+            if (["update-workspace", "workspace-capture-failed"].includes(request.action)) {
+                const id = request.captureId || 0;
+                const queuedId = queuedWorkspaceRequests.at(-1)?.captureId || 0;
+                if (id > queuedId) queuedWorkspaceRequests = [];
+                if (!queuedWorkspaceRequests.length || id >= queuedId) queuedWorkspaceRequests.push(request);
+            }
             return;
         }
         perform(async () => {
@@ -1760,6 +1807,30 @@
                 say(request.error || "Could not capture the workspace.", true);
                 return;
             }
+            if (request.action === "sync-browser") {
+                if (selectingWorkspaceItems) {
+                    inlineStatus("#workspace-status", "Finish selecting items before syncing a browser.", true);
+                    finishShortcutNotice(request.noticeId, "review", "Finish selecting items before syncing tabs.");
+                    return;
+                }
+                displayWorkspaceSurface("library");
+                focusWhenReady(() => window.dispatchEvent(new window.CustomEvent("warp-browser-sync-request", {detail:{noticeId:request.noticeId}})));
+                return;
+            }
+            if (request.action === "edit-workspace" || request.action === "edit-saved-browser") {
+                if (selectingWorkspaceItems) { inlineStatus("#workspace-status", "Finish selecting items before editing.", true); return; }
+                if (request.action === "edit-saved-browser") {
+                    displayWorkspaceSurface("library");
+                    focusWhenReady(() => window.dispatchEvent(new window.CustomEvent("warp-edit-saved-browser", {detail:request.id})));
+                    return;
+                }
+                if (!draft) { store = await native.core.invoke("get_workspaces"); render(); }
+                const profile = store.profiles.find(item => item.id === request.id);
+                const card = savedWorkspaceCard(request.id);
+                if (!profile || !card) { inlineStatus("#workspace-status", "That workspace is no longer available.", true); return; }
+                displayWorkspaceSurface("library"); requestWorkspaceEdit(card, profile);
+                return;
+            }
             if (request.action !== "update-workspace") {
                 return;
             }
@@ -1767,9 +1838,10 @@
                 latestCaptureId = request.captureId;
                 for (const job of [...draftCaptures]) if (job.captureId) finishDraftCapture(job, null, "Capture interrupted");
                 const hadDraft = !!draft;
-                currentCapture = {id:request.captureId, pending:true, choice:null, awaitingReplacement:false};
+                currentCapture = {id:request.captureId, noticeId:request.noticeId, pending:true, choice:null, awaitingReplacement:false};
                 pendingCapture = request.capture;
                 if (hadDraft) {
+                    finishShortcutNotice(request.noticeId, "review", "Finish the open workspace draft before syncing.");
                     currentCapture.awaitingReplacement = true;
                     const id = request.captureId;
                     replaceDraft(() => perform(async () => {
@@ -1779,6 +1851,12 @@
                         if (currentCapture?.id === id) { currentCapture = null; pendingCapture = null; }
                     });
                 } else if (!store.profiles.length) finishHotkeyChoice("new");
+                else if (!selectingWorkspaceItems && exactCapturedWorkspace(request.capture.profile)) {
+                    currentCapture.autoCandidate = exactCapturedWorkspace(request.capture.profile).profile.id;
+                    displayWorkspaceSurface("library");
+                    select("#workspace-capture-pending-message").textContent = "Syncing the matching workspace…";
+                    select("#workspace-capture-pending").hidden = false;
+                }
                 else showCaptureChoices();
                 return;
             }
@@ -1791,6 +1869,48 @@
                 if (currentCapture.draftJob) {
                     finishDraftCapture(currentCapture.draftJob, request.capture.profile);
                     currentCapture = null; pendingCapture = null;
+                    return;
+                }
+                if (currentCapture.autoCandidate) {
+                    if (draft || selectingWorkspaceItems) {
+                        finishShortcutNotice(currentCapture.noticeId, "review", "Finish editing before syncing the workspace.");
+                        currentCapture = null; pendingCapture = null;
+                        select("#workspace-capture-pending").hidden = true;
+                        inlineStatus(draft ? "#workspace-editor-status" : "#workspace-status", "Workspace sync was not saved because an edit is in progress. Finish it and try again.", true);
+                        return;
+                    }
+                    if (pendingSavedTabRefreshes.has(currentCapture.autoCandidate)) {
+                        showCaptureChoices();
+                        inlineStatus("#workspace-hotkey-status", "Browser tabs are already updating for this workspace. Wait for that update, then review and save.");
+                        return;
+                    }
+                    const candidate = exactCapturedWorkspace(request.capture.profile);
+                    if (candidate?.profile.id === currentCapture.autoCandidate) {
+                        try {
+                            const next = await native.core.invoke("sync_captured_workspace", {workspaceId:candidate.profile.id, capture:clone(request.capture.profile), expected:clone(store)});
+                            if (!next) {
+                                showCaptureChoices();
+                                inlineStatus("#workspace-hotkey-status", "Review the workspace before saving; some windows or browser tabs could not be identified.");
+                                return;
+                            }
+                            store = next;
+                            render();
+                            await refreshWorkspaceLocations();
+                            finishShortcutNotice(currentCapture.noticeId, "success", `Workspace synced: ${shortSyncName(candidate.profile.name)}.`);
+                            currentCapture = null; pendingCapture = null;
+                            select("#workspace-capture-pending").hidden = true;
+                            displayWorkspaceSurface("library");
+                            inlineStatus("#workspace-status", `Synced workspace ${candidate.profile.name}.`);
+                            window.dispatchEvent(new window.CustomEvent("warp-sync-complete", {detail:{message:`Synced workspace ${candidate.profile.name}.`}}));
+                        } catch (error) {
+                            finishShortcutNotice(currentCapture?.noticeId, "error", "Workspace sync failed. Review it in Window Warp.");
+                            showCaptureChoices();
+                            inlineStatus("#workspace-hotkey-status", `Could not sync automatically: ${errorText(error)} Review and try again.`, true);
+                        }
+                    } else {
+                        showCaptureChoices();
+                        inlineStatus("#workspace-hotkey-status", "Review the workspace before saving; some windows or browser tabs could not be identified.");
+                    }
                     return;
                 }
                 if (choice) finishHotkeyChoice(choice.mode, choice.targetId);
@@ -1808,6 +1928,9 @@
             pendingCapture = request.capture;
             if (!store.profiles.length) { finishHotkeyChoice("new"); return; }
             showCaptureChoices();
+        }, error => {
+            finishShortcutNotice(request.noticeId, "error", "Sync couldn’t start. Open Window Warp for details.");
+            say(String(error), true);
         });
     }
     window.addEventListener("warp-workspace-request", event => receiveWorkspaceRequest(event.detail));
@@ -1815,17 +1938,24 @@
     const bridgePoll = window.setInterval?.(() => { if (native && draft && !select("#workspaces-page").hidden && draft.items.some(isBrowserItem)) refreshBridgeStatus(); }, 15000);
     bridgePoll?.unref?.();
     window.addEventListener("warp-desktop-changed", () => { if (!select("#workspaces-page").hidden) { refreshWorkspaceLocations(); refreshDisplayContext(); } });
-    window.addEventListener("warp-browser-updated", event => {
+    function workspaceUpdated(event, deleted = false) {
         browserUpdateSequence++;
         browserUpdatePending = true;
-        if (typeof event.detail === "string" && event.detail) browserUpdatedIds.add(event.detail);
+        if (typeof event.detail === "string" && event.detail) {
+            browserUpdatedIds.add(event.detail);
+            if (deleted) deletedWorkspaceIds.add(event.detail);
+        }
         else browserUpdateUnknown = true;
         if (draft && editingId && (browserUpdateUnknown || browserUpdatedIds.has(editingId))) {
-            const message = "Browser URLs changed while this draft was open. Cancel and reopen it to keep the newer URLs.";
+            const message = deletedWorkspaceIds.has(editingId)
+                ? "This workspace was deleted while the draft was open. Cancel and reopen the workspace list before saving."
+                : "Browser URLs changed while this draft was open. Cancel and reopen it to keep the newer URLs.";
             inlineStatus("#workspace-save-status", message, true);
         }
         else if (!draft) refreshBrowserUpdate();
-    });
+    }
+    window.addEventListener("warp-browser-updated", event => workspaceUpdated(event));
+    window.addEventListener("warp-workspaces-updated", event => workspaceUpdated(event, true));
     select("#show-workspaces").addEventListener("click", async () => {
         showPage("workspaces");
         refreshWorkspaceLocations();

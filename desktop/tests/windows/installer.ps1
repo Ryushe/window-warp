@@ -6,12 +6,17 @@ Read-only installer preflight, or opt-in install/uninstall acceptance in a fresh
 #>
 [CmdletBinding()]
 param(
-    [string]$Installer = "$PSScriptRoot/../../src-tauri/target/release/bundle/nsis/Window Warp_0.1.0_x64-setup.exe",
+    [string]$Installer = '',
     [switch]$Execute
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not [Environment]::Is64BitProcess) { throw 'Run this fixture in 64-bit PowerShell.' }
+if (-not $Installer) {
+    $desktop = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+    $version = (Get-Content -LiteralPath (Join-Path $desktop 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json).version
+    $Installer = Join-Path $desktop "src-tauri/target/release/bundle/nsis/Window Warp_${version}_x64-setup.exe"
+}
 $installerPath = (Resolve-Path -LiteralPath $Installer).Path
 $runKey = 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Run'
 $uninstallKey = 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Uninstall/Window Warp'

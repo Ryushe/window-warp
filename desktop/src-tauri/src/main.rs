@@ -13,11 +13,14 @@ mod linux_control;
 #[cfg(target_os = "linux")]
 mod linux_gestures;
 #[cfg(target_os = "linux")]
+mod linux_motion;
+#[cfg(target_os = "linux")]
 mod linux_override;
 #[cfg(any(target_os = "linux", test))]
 mod linux_physical;
 #[cfg(target_os = "linux")]
 mod linux_pointer;
+mod motion;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
@@ -29,11 +32,13 @@ mod process_info;
 mod radial;
 mod retile;
 mod startup;
+mod sync_notice;
 mod terminal;
 mod window_match;
 mod window_picker;
 #[cfg(windows)]
 mod windows_apps;
+mod workspace_launcher;
 mod workspaces;
 #[cfg(any(windows, test))]
 mod wsl;
@@ -187,7 +192,7 @@ mod quick_focus_tests {
 struct Runtime {
     enabled: Mutex<bool>,
     control_busy: std::sync::atomic::AtomicBool,
-    control_request: Mutex<Option<serde_json::Value>>,
+    control_request: Mutex<std::collections::VecDeque<serde_json::Value>>,
     shortcut_error: Mutex<Option<String>>,
     workspace_io: Mutex<()>,
     restoring: std::sync::atomic::AtomicBool,
@@ -373,7 +378,7 @@ fn take_control_request(app: AppHandle) -> Result<Option<serde_json::Value>, Str
         .control_request
         .lock()
         .map_err(|e| e.to_string())?
-        .take())
+        .pop_front())
 }
 #[tauri::command]
 fn get_startup() -> Result<bool, String> {
@@ -479,61 +484,64 @@ async fn refresh_saved_browser(app: AppHandle, id: String) -> Result<SavedBrowse
     let [original] = before.items.as_slice() else {
         return Err("This saved browser cannot be refreshed.".into());
     };
-    let current = if original.window.id.is_empty() || original.window.pid == 0 {
-        None
-    } else {
-        match browser_bridge::current_browser_tabs(
-            app.clone(),
-            original.window.id.clone(),
-            original.window.pid,
-        )
-        .await
-        {
-            Ok(current) => current,
-            Err(error) => {
-                eprintln!("Could not refresh saved browser: {error}");
-                None
-            }
-        }
+    let current =
+        browser_bridge::current_saved_browser_tabs(app.clone(), id.clone(), original.clone())
+            .await?;
+    let (current_browser, version) = match current {
+        Some((browser, version, generation, client_id, window_id)) => (
+            Some(browser),
+            Some((version, generation, client_id, window_id)),
+        ),
+        None => (None, None),
     };
     let runtime = app.state::<Runtime>();
     let _guard = runtime.workspace_io.lock().map_err(|e| e.to_string())?;
-    let mut store = workspaces::load_saved_browsers(&app)?;
-    let profile = store
-        .profiles
-        .iter_mut()
-        .find(|profile| profile.id == id)
-        .ok_or("This saved browser no longer exists.")?;
-    let [item] = profile.items.as_mut_slice() else {
-        return Err("This saved browser cannot be refreshed.".into());
-    };
-    let unchanged = item.window.id == original.window.id
-        && item.window.pid == original.window.pid
-        && item.browser == original.browser;
-    let refreshed = if unchanged {
-        item.browser
+    let refresh = || -> Result<SavedBrowserRefresh, String> {
+        let mut store = workspaces::load_saved_browsers(&app)?;
+        let profile = store
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == id)
+            .ok_or("This saved browser no longer exists.")?;
+        let [item] = profile.items.as_mut_slice() else {
+            return Err("This saved browser cannot be refreshed.".into());
+        };
+        let unchanged = item.window.id == original.window.id
+            && item.window.pid == original.window.pid
+            && item.browser == original.browser;
+        let refreshed = if unchanged {
+            item.browser
+                .as_ref()
+                .zip(current_browser.as_ref())
+                .and_then(|(saved, current)| workspaces::refreshed_saved_browser(saved, current))
+        } else {
+            None
+        };
+        let was_refreshed = refreshed.is_some();
+        let changed = refreshed
             .as_ref()
-            .zip(current.as_ref())
-            .and_then(|(saved, current)| workspaces::refreshed_saved_browser(saved, current))
+            .is_some_and(|browser| item.browser.as_ref() != Some(browser));
+        if let Some(browser) = refreshed {
+            item.browser = Some(browser);
+        }
+        let result = SavedBrowserRefresh {
+            profile: profile.clone(),
+            refreshed: was_refreshed,
+        };
+        if changed {
+            workspaces::save_saved_browsers(&app, &store)?;
+            let _ = app.emit("warp-saved-browsers-updated", ());
+        }
+        Ok(result)
+    };
+    if let Some((version, generation, client_id, window_id)) = version {
+        app.state::<browser_bridge::Bridge>()
+            .with_current_destination(
+                &id, &version, generation, original, &client_id, window_id, refresh,
+            )
     } else {
-        None
-    };
-    let was_refreshed = refreshed.is_some();
-    let changed = refreshed
-        .as_ref()
-        .is_some_and(|browser| item.browser.as_ref() != Some(browser));
-    if let Some(browser) = refreshed {
-        item.browser = Some(browser);
+        refresh()
     }
-    let result = SavedBrowserRefresh {
-        profile: profile.clone(),
-        refreshed: was_refreshed,
-    };
-    if changed {
-        workspaces::save_saved_browsers(&app, &store)?;
-        let _ = app.emit("warp-saved-browsers-updated", ());
-    }
-    Ok(result)
 }
 
 #[tauri::command]
@@ -603,7 +611,7 @@ async fn firefox_sessions(profile_path: String) -> Result<Vec<firefox::Browser>,
 #[tauri::command]
 async fn capture_workspace(app: AppHandle, name: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let windows = platform::snapshot(&app)?;
+        let windows = platform::snapshot_current(&app)?;
         let store = workspaces::load(&app)?;
         let suggested = workspaces::best_match(&store.profiles, &windows);
         let mut profile = workspaces::capture(windows, name);
@@ -622,7 +630,7 @@ async fn start_workspace_capture(
     name: String,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let windows = platform::snapshot(&app)?;
+        let windows = platform::snapshot_current(&app)?;
         let store = workspaces::load(&app)?;
         let suggested = workspaces::best_match(&store.profiles, &windows);
         let mut profile = workspaces::capture(windows, name);
@@ -714,6 +722,10 @@ async fn restore_destination(
     tauri::async_runtime::spawn_blocking(move || {
         use std::sync::atomic::Ordering;
         let runtime = app.state::<Runtime>();
+        // Admission and reading the saved profile share the same lock as
+        // extension deletion. A delete can neither slip into an admitted
+        // restore nor leave an already-deleted profile queued to open.
+        let admission = runtime.workspace_io.lock().map_err(|error| error.to_string())?;
         if runtime.restoring.swap(true, Ordering::SeqCst) {
             return Err("A workspace is already being restored.".into());
         }
@@ -732,15 +744,32 @@ async fn restore_destination(
             .find(|p| p.id == id)
             .cloned()
             .ok_or("Workspace no longer exists.")?;
+        drop(admission);
+        if profile.platform != std::env::consts::OS {
+            return Err("This workspace was captured on another operating system. Import or adapt its app commands before launching it here.".into());
+        }
         if saved_browser && force_new {
             for item in &mut profile.items { item.launch.new_window = true; }
         }
         let active_targets = browser_bridge::workspace_active_targets_here(&app, &profile)?;
         let desktop = platform::current_desktop_key(&app).ok();
-        let mut results = workspaces::restore(&app, &profile, &runtime.cancel_restore, desktop.as_deref(), &active_targets)?;
-        for index in app.state::<browser_bridge::Bridge>().focus_restored_tabs(&app, &profile, &results, &runtime.cancel_restore) {
+        // A restore may reuse a browser window, but the desktop cannot safely
+        // identify its WebExtension window ID from a native handle alone.
+        let relink = app.state::<browser_bridge::Bridge>().invalidate_reused_browser_bindings(&app, &profile)?;
+        let mut results = workspaces::restore(&app, &profile, &runtime.cancel_restore, desktop.as_deref(), &active_targets)
+            .map_err(|error| if relink { format!("{error} Browser sync destinations were cleared; choose them again in the extension.") } else { error })?;
+        if relink && results.is_empty() {
+            return Err("Opening stopped before any windows were restored. Browser sync destinations were cleared; choose them again in the extension.".into());
+        }
+        if relink {
+            if let Some(result) = results.first_mut() {
+                let message = "Some browser sync destinations were cleared because the workspace can reuse an existing window. Choose a destination in the extension before syncing.";
+                result.warning = Some(match result.warning.take() { Some(previous) => format!("{previous} {message}"), None => message.into() });
+            }
+        }
+        for index in workspaces::browser_selections_needing_review(&profile, &results) {
             if let Some(result) = results.get_mut(index) {
-                let message = "Could not confirm the saved browser tab is selected. Check the browser extension or select it manually.";
+                let message = "Could not confirm the saved browser tab is selected. Select it manually if needed.";
                 result.warning = Some(match result.warning.take() { Some(previous) => format!("{previous} {message}"), None => message.into() });
             }
         }
@@ -858,6 +887,14 @@ fn show(app: &AppHandle) {
     #[cfg(not(windows))]
     show_now(app);
 }
+fn show_sync_review(app: &AppHandle, id: u64) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if sync_notice::needs_review(id) {
+            show_now(&app);
+        }
+    });
+}
 fn show_now(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         #[cfg(windows)]
@@ -879,6 +916,8 @@ fn show_now(app: &AppHandle) {
             platform::raise_window(hwnd.0 as isize);
         }
         let _ = window.set_focus();
+        // The opening animation waits for this after a hidden start at sign-in.
+        let _ = window.emit("warp-shown", ());
         #[cfg(target_os = "linux")]
         {
             let app = app.clone();
@@ -892,6 +931,24 @@ fn show_now(app: &AppHandle) {
     }
 }
 fn main() {
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "linux")]
+    let context = {
+        let mut context = context;
+        // GTK/KWin can stretch a fixed-size hidden WebKit window to the full
+        // screen height on first show. Keep the undecorated popup at its
+        // requested size by allowing the compositor to resize it on Linux.
+        for window in context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .filter(|window| window.label == "quick" || window.label == "workspace-launcher")
+        {
+            window.resizable = true;
+        }
+        context
+    };
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .manage(Runtime::default())
@@ -902,6 +959,9 @@ fn main() {
     let builder = builder.manage(linux_control::ControlState::default());
     builder
         .setup(|app| {
+            if let Err(error) = sync_notice::install(app.handle()) {
+                eprintln!("Could not create sync feedback: {error}");
+            }
             if let Err(error) = browser_bridge::refresh_prepared_extensions(app.handle()) {
                 eprintln!("Extension update: {error}");
             }
@@ -992,6 +1052,11 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "workspace-launcher" {
+                if let tauri::WindowEvent::Focused(focused) = event {
+                    workspace_launcher::focus_changed(*focused);
+                }
+            }
             // Windows keeps the radial picker non-focusable so releasing Win
             // cannot discard a selection. KDE focuses it and can cancel when
             // the user moves focus elsewhere.
@@ -1062,6 +1127,13 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            motion::set_motion,
+            workspace_launcher::workspace_launcher_data,
+            workspace_launcher::set_workspace_favorites,
+            workspace_launcher::take_workspace_launcher_selection,
+            workspace_launcher::hide_workspace_launcher,
+            workspace_launcher::dismiss_workspace_launcher_on_blur,
+            workspace_launcher::show_workspace_manager,
             get_import_monitors,
             get_monitors,
             browser_bridge::bridge_status,
@@ -1073,7 +1145,11 @@ fn main() {
             browser_bridge::workspace_go_to_desktop,
             browser_bridge::workspace_move_to_desktop,
             browser_bridge::browser_profiles,
-            browser_bridge::current_browser_tabs,
+            browser_bridge::sync_last_linked_browser,
+            browser_bridge::sync_captured_workspace,
+            sync_notice::current_sync_notice,
+            sync_notice::finish_sync_notice,
+            sync_notice::hide_sync_notice,
             browser_bridge::current_workspace_tabs,
             browser_bridge::update_saved_workspace_tabs,
             browser_bridge::set_bridge_enabled,
@@ -1118,7 +1194,7 @@ fn main() {
             radial::radial_view,
             radial::cancel_radial
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("Could not start Window Warp")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {

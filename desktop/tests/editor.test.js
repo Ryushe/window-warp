@@ -54,12 +54,31 @@ async function editor({ failLoad = false, failSave = false, failEnable = false, 
     await tick();
     return { window, document, calls, listeners, setMonitors(value) { monitors = value; },
         async openMonitors() { const section=document.querySelector('#monitor-settings'); section.open=true; section.dispatchEvent(new window.Event('toggle')); await tick(); },
-        async control(request) { controlRequests.push(request); listeners.get("warp-control")(); await tick(); }, input(selector, value) {
+        async control(request) { controlRequests.push(request); listeners.get("warp-control")(); await tick(); },
+        async controlBatch(...requests) { controlRequests.push(...requests); listeners.get("warp-control")(); await tick(); await tick(); }, input(selector, value) {
         const field = document.querySelector(selector);
         field.value = value;
         field.dispatchEvent(new window.Event("input"));
     }, async click(selector) { document.querySelector(selector).click(); await tick(); } };
 }
+
+test("queued shortcut requests are delivered in order even when one event wakes the UI", async () => {
+    const e=await editor();
+    const received=[];
+    e.window.addEventListener("warp-workspace-request",event=>received.push(event.detail.action));
+    await e.controlBatch({action:"update-workspace",capturing:true},{action:"sync-browser"},{action:"update-workspace",capturing:false});
+    assert.deepEqual(received,["update-workspace","sync-browser","update-workspace"]);
+});
+
+test("sync success appears as a dismissible status notification", async () => {
+    const e=await editor();
+    e.window.dispatchEvent(new e.window.CustomEvent("warp-sync-complete",{detail:{message:"Synced Research."}}));
+    assert.equal(e.document.querySelector("#sync-notice").hidden,false);
+    assert.equal(e.document.querySelector("#sync-notice").getAttribute("role"),"status");
+    assert.equal(e.document.querySelector("#sync-notice-text").textContent,"Synced Research.");
+    await e.click("#sync-notice-dismiss");
+    assert.equal(e.document.querySelector("#sync-notice").hidden,true);
+});
 
 test("find open apps adds unambiguous identifiers to the draft and reports missing apps", async () => {
     const e = await editor({platform:"linux", bindings:[

@@ -1,19 +1,21 @@
-name: Package Firefox add-on
+name: Publish Firefox add-on
 
 on:
   release:
     types: [published]
+  # Run this from main first when a desktop release needs the new extension.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: firefox-addon-package
+  group: firefox-addon-publish
   cancel-in-progress: false
 
 jobs:
-  package:
-    if: ${{ !github.event.release.prerelease }}
+  publish:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' || github.event_name == 'release' && !github.event.release.prerelease }}
     runs-on: ubuntu-24.04
     env:
       NO_UPDATE_NOTIFIER: '1'
@@ -40,15 +42,39 @@ jobs:
         run: node scripts/firefox-release.mjs prepare "$RUNNER_TEMP/window-warp-firefox"
       - name: Validate Firefox extension
         run: npx --no-install web-ext lint --source-dir "$RUNNER_TEMP/window-warp-firefox/extension" --no-config-discovery
-      - name: Build ZIP for manual submission
+      - name: Build ZIP
         run: >-
           npx --no-install web-ext build
           --source-dir "$RUNNER_TEMP/window-warp-firefox/extension"
           --artifacts-dir "$RUNNER_TEMP/window-warp-firefox/artifacts"
           --no-config-discovery
-      - name: Keep ZIP for manual submission
+      - name: Keep ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: window-warp-firefox-manual-submission
+          name: window-warp-firefox
           path: ${{ runner.temp }}/window-warp-firefox/artifacts/*.zip
           if-no-files-found: error
+      - name: Check existing Mozilla version
+        id: version
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: node scripts/firefox-release.mjs plan "$RUNNER_TEMP/window-warp-firefox"
+      - name: Submit to Firefox Add-ons
+        if: steps.version.outputs.submit == 'true'
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          # Mozilla rejects a key that was saved with a stray space or line break.
+          WEB_EXT_API_KEY="$(printf '%s' "$AMO_JWT_ISSUER" | tr -d '[:space:]')"
+          WEB_EXT_API_SECRET="$(printf '%s' "$AMO_JWT_SECRET" | tr -d '[:space:]')"
+          echo "::add-mask::$WEB_EXT_API_KEY"
+          echo "::add-mask::$WEB_EXT_API_SECRET"
+          export WEB_EXT_API_KEY WEB_EXT_API_SECRET
+          npx --no-install web-ext sign \
+            --source-dir "$RUNNER_TEMP/window-warp-firefox/extension" \
+            --channel listed \
+            --amo-metadata "$RUNNER_TEMP/window-warp-firefox/amo-metadata.json" \
+            --approval-timeout 0 \
+            --no-config-discovery

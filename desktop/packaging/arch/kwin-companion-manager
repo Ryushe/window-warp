@@ -1,0 +1,120 @@
+#!/usr/bin/bash
+# Keep the packaged plugin unreachable unless it matches the installed KWin.
+
+warp_remove_link() {
+    local link=$1 expected_target=$2 actual
+    if [[ -L "$link" ]]; then
+        actual=$(/usr/bin/readlink -- "$link") || return 1
+        if [[ "$actual" != "$expected_target" ]]; then
+            printf 'Window Warp: refusing to replace an unrecognized companion link: %s\n' "$link" >&2
+            return 1
+        fi
+        /usr/bin/rm -- "$link"
+    elif [[ -e "$link" ]]; then
+        printf 'Window Warp: refusing to replace an unrecognized companion file: %s\n' "$link" >&2
+        return 1
+    fi
+}
+
+warp_compositors_match() {
+    local proc_root=$1 bin_root=$2 process name
+    for process in "$proc_root"/[0-9]*; do
+        [[ -d "$process" ]] || continue
+        if ! IFS= read -r name < "$process/comm" 2>/dev/null; then
+            [[ ! -d "$process" ]] && continue
+            return 1
+        fi
+        case "$name" in
+            kwin_wayland|kwin_x11)
+                if ! [[ "$process/exe" -ef "$bin_root/$name" ]]; then
+                    [[ ! -d "$process" ]] && continue
+                    return 1
+                fi
+                ;;
+        esac
+    done
+}
+
+warp_reconcile() {
+    local link=$1 module=$2 built=$3 installed=$4 proc_root=$5 bin_root=$6 marker=$7
+    warp_remove_link "$link" "$module" || return 1
+    if [[ -e "$marker" || -L "$marker" ]]; then
+        printf '%s\n' 'Window Warp: companion activation is waiting for the package transaction to finish.'
+        return 0
+    fi
+    if [[ -z "$built" || -z "$installed" || "$built" != "$installed" || ! -f "$module" || -L "$module" ]]; then
+        printf '%s\n' 'Window Warp: rebuild or update Warp for the installed KWin to restore its KDE companion.'
+        return 0
+    fi
+    if ! warp_compositors_match "$proc_root" "$bin_root"; then
+        printf '%s\n' 'Window Warp: restart the computer to activate the matching KDE companion.'
+        return 0
+    fi
+    /usr/bin/ln -s -- "$module" "$link"
+}
+
+warp_main() {
+    local mode=${1:-} runtime=/run/window-warp
+    local link=/run/window-warp/kwin-companion.so
+    local module=/usr/lib/window-warp/kwin/windowwarp_companion.so
+    local version_file=/usr/lib/window-warp/kwin/package-version
+    local marker=/run/window-warp/updating built= installed= package_name
+
+    if [[ -L "$runtime" || ( -e "$runtime" && ! -d "$runtime" ) ]]; then
+        printf '%s\n' 'Window Warp: its runtime directory is not a directory.' >&2
+        return 1
+    fi
+    /usr/bin/mkdir -p -m 0755 -- "$runtime" || return 1
+    if [[ $(/usr/bin/stat -c '%u' -- "$runtime") != 0 ]]; then
+        printf '%s\n' 'Window Warp: its runtime directory is not owned by root.' >&2
+        return 1
+    fi
+    /usr/bin/chmod 0755 -- "$runtime" || return 1
+    if [[ -L "$runtime/lock" || ( -e "$runtime/lock" && ! -f "$runtime/lock" ) ]]; then
+        printf '%s\n' 'Window Warp: its runtime lock is not a regular file.' >&2
+        return 1
+    fi
+    exec 9>>"$runtime/lock" || return 1
+    /usr/bin/flock -x 9 || return 1
+
+    case "$mode" in
+        prepare)
+            if ! /usr/bin/mkdir -m 0755 -- "$marker" 2>/dev/null; then
+                if [[ ! -d "$marker" || -L "$marker" ]]; then
+                    printf '%s\n' 'Window Warp: cannot protect the companion during this package transaction.' >&2
+                    return 1
+                fi
+            fi
+            warp_remove_link "$link" "$module"
+            ;;
+        deactivate)
+            warp_remove_link "$link" "$module"
+            ;;
+        complete|reconcile)
+            if [[ "$mode" == complete && ( -e "$marker" || -L "$marker" ) ]]; then
+                if [[ -L "$marker" || ! -d "$marker" ]] || ! /usr/bin/rmdir -- "$marker"; then
+                    printf '%s\n' 'Window Warp: cannot finish the companion package transaction.' >&2
+                    return 1
+                fi
+            fi
+            if [[ -f "$version_file" && ! -L "$version_file" ]]; then
+                IFS= read -r built < "$version_file" || true
+            fi
+            if installed=$(/usr/bin/pacman -Q kwin 2>/dev/null); then
+                read -r package_name installed <<< "$installed"
+                [[ "$package_name" == kwin ]] || installed=
+            else
+                installed=
+            fi
+            warp_reconcile "$link" "$module" "$built" "$installed" /proc /usr/bin "$marker"
+            ;;
+        *)
+            printf '%s\n' 'Usage: kwin-companion-manager {prepare|deactivate|complete|reconcile}' >&2
+            return 2
+            ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    warp_main "$@"
+fi

@@ -234,6 +234,10 @@ impl Endpoint {
         crate::platform::script_ready(ticket);
     }
 
+    fn portal_open(&self, token: &str) -> bool {
+        token == self.token && crate::linux_motion::opening()
+    }
+
     fn gesture_pointer(&self, token: &str, id: &str, pointer: &str) {
         let generation = serde_json::from_str::<Value>(pointer)
             .ok()

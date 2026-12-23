@@ -56,7 +56,14 @@ function watchShortcutPicker(root, onChange) {
         root.querySelectorAll("[data-mod]").forEach((button) => button.setAttribute("aria-pressed", "false"));
         update();
     });
-    root.querySelector("[data-field=shortcut], #quick-entry, #quick-shortcut")?.addEventListener("keydown", (event) => {
+    const field = root.querySelector("[data-field=shortcut], #quick-entry, #quick-shortcut");
+    globalThis.WarpKeys?.attach(root, field, (name, modifier) => {
+        if (modifier) root.querySelector(`[data-mod="${name}"]`)?.setAttribute("aria-pressed", "false");
+        else root.dataset.shortcutKey = "";
+        update();
+        field.focus();
+    });
+    field?.addEventListener("keydown", (event) => {
         if (event.key === "Enter" && event.target?.id === "quick-entry") return;
         if (event.key === "Escape" || ["Control", "Shift", "Alt", "Meta"].includes(event.key)) return;
         const key = String(event.code || event.key || "").replace(/^Key/, "").replace(/^Digit/, "").replace(/^Arrow/, "");

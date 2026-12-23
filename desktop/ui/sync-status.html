@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Window Warp sync</title>
+  <link rel="stylesheet" href="sync-status.css">
+  <script src="motion.js"></script>
+  <script src="warp-draw.js"></script>
+  <script src="sync-status.js" defer></script>
+</head>
+<body>
+  <div class="notice" role="status" aria-live="polite">
+    <canvas id="tornado" aria-hidden="true"></canvas>
+    <span class="indicator" aria-hidden="true"></span>
+    <div><strong>Window Warp</strong><p id="message">Starting sync…</p></div>
+  </div>
+</body>
+</html>
