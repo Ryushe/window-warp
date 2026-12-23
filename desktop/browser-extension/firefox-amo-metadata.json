@@ -11,6 +11,9 @@
   },
   "version": {
     "license": "MIT",
+    "release_notes": {
+      "en-US": "Works with Window Warp 0.1.9 or later. Update the desktop app too: browser sync pauses while one of them is older."
+    },
     "approval_notes": "The extension requires the Window Warp desktop app. Open Settings in the app to prepare the Firefox connection, then enter its pairing code in the extension. Browser tab information is shared with the desktop app over localhost when requested, or continuously when the user enables live tab sharing. Private browsing windows are excluded."
   }
 }

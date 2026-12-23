@@ -7,6 +7,10 @@ import {parseHTML} from "linkedom";
 
 const source = fs.readFileSync(new URL("../browser-extension/common/background.js", import.meta.url), "utf8");
 const tick = () => new Promise(resolve => setImmediate(resolve));
+// The browser's encryption runs on other threads, so a busy computer can need more turns than a fixed count.
+async function until(ready) {
+    for (const end = Date.now() + 10000; !ready() && Date.now() < end;) await tick();
+}
 const captureCandidate = {id:"native-42",pid:123,revision:"native-rev",title:"PRIVATE WINDOW TITLE",appId:"firefox",path:"/usr/bin/firefox",rect:{x:120,y:30,width:900,height:700},monitor:1,monitorName:"Main display"};
 function event() { return {listeners:[],addListener(fn){this.listeners.push(fn);}}; }
 async function fixture(firefox = false, {installType = "development", version = "0.1.1", marker = "fixture-installation", initialData = {}, sessionData = null, uuidValue = "fixture", onSet = null, onGet = null, waitForPoll = true} = {}) {
@@ -273,7 +277,7 @@ test("turning live off during authentication prevents reading and sending tabs",
     await e.send("status"); e.clearTimers(); e.blockChallenge(2);
     const reads=e.windowReads, snapshots=e.calls.filter(call=>call.body.action==="snapshot").length;
     e.api.tabs.onCreated.listeners[0](); const sending=e.runTimer();
-    for(let i=0;i<100 && !e.challengeWaiting;i++) await tick();
+    await until(()=>e.challengeWaiting);
     assert.equal(e.challengeWaiting,true);
     e.data.liveSharing=false; e.data.liveUserDisabled=true;
     e.api.storage.onChanged.listeners[0]({liveSharing:{newValue:false}});
@@ -455,7 +459,7 @@ test("window bindings use the browser session and are forgotten on close", async
     assert.equal(reloaded.calls[0].body.sessionId,"session-one");
     assert.equal(nextSession.calls[0].body.sessionId,"session-two");
     first.api.windows.onRemoved.listeners[0](7);
-    for(let i=0;i<20 && !first.calls.some(call=>call.body.action==="forget-window");i++) await tick();
+    await until(()=>first.calls.some(call=>call.body.action==="forget-window"));
     const request=first.calls.find(call=>call.body.action==="forget-window").body;
     assert.equal(request.windowId,7); assert.equal(request.sessionId,"session-one");
     assert.deepEqual(request.windows,[]);
@@ -473,7 +477,7 @@ test("a new browser session restores opted-in live sharing only when the desktop
 test("a pending poll cannot restore live sharing after the user turns it off", async () => {
     const e=await fixture(true); e.data.liveSharing=true; e.server.sessionKnown=false; e.server.previousClientKnown=true; e.server.updateSessionKnown=true;
     e.blockPoll(); const polling=e.api.alarms.onAlarm.listeners[0]({name:"connection"});
-    for(let i=0;i<100 && !e.calls.some(call=>call.body.action==="poll" && call !== e.calls[0]);i++) await tick();
+    await until(()=>e.calls.some(call=>call.body.action==="poll" && call !== e.calls[0]));
     e.data.liveSharing=false; e.data.liveUserDisabled=true;
     const off=e.send("set-live",{live:false});
     e.releasePoll(); await polling; await off;
@@ -489,7 +493,7 @@ test("a newer live opt-in cancels an unsent reconciliation", async () => {
     const e=await fixture(true); e.data.liveSharing=false; e.data.liveUserDisabled=true; e.server.live=true; e.server.updateSessionKnown=true;
     e.blockChallenge(2);
     const polling=e.api.alarms.onAlarm.listeners[0]({name:"connection"});
-    for(let i=0;i<100 && !e.challengeWaiting;i++) await tick();
+    await until(()=>e.challengeWaiting);
     assert.equal(e.challengeWaiting,true);
     e.data.liveUserDisabled=false;
     const enabling=e.send("set-live",{live:true});
@@ -503,7 +507,7 @@ test("concurrent first requests share one client identity", async () => {
     const e=await fixture(true,{initialData:{clientId:""},uuidValue:"new-client",waitForPoll:false,
         onSet:async values=>{if (values.clientId) {writes++; await blocked;}}});
     const second=e.send("status");
-    for(let i=0;i<20 && !writes;i++) await tick();
+    await until(()=>writes);
     assert.equal(writes,1);
     release(); await e.waitInitialPoll(); await second;
     assert.ok(e.calls.length >= 2);
@@ -604,7 +608,7 @@ test("an explicit live opt-out during opening cannot be undone by its guard", as
     e.api.tabs.create=async()=>({id:1}); e.api.tabs.get=async()=>({id:1,status:"complete",url:"https://one.test/"});
     await e.send("status"); pauseGuard=true;
     const opening=e.send("open-saved-in-current",{savedBrowserId:"saved",windowId:7});
-    for(let i=0;i<100 && !waiting;i++) await tick();
+    await until(()=>waiting);
     assert.equal(waiting,true);
     e.data.liveSharing=false; e.data.liveUserDisabled=true; e.data.openHereResume=false;
     e.api.storage.onChanged.listeners[0]({liveSharing:{newValue:false}});
@@ -621,7 +625,7 @@ test("slow-loading tabs keep live updates paused until they finish", async () =>
     e.api.tabs.get=async()=>({id:1,status:++reads === 1 ? "loading" : "complete",url:"https://one.test/"});
     await e.send("status"); e.clearTimers();
     const opening=e.send("open-saved-in-current",{savedBrowserId:"saved",windowId:7});
-    for(let i=0;i<100 && !reads;i++) await tick();
+    await until(()=>reads);
     assert.equal(reads,1); assert.equal(e.data.liveSharing,false); assert.ok(e.data.openHereGuard);
     assert.equal(e.calls.filter(call=>call.body.action==="snapshot" && call.body.live).length,0);
     await e.runTimer();
@@ -636,7 +640,7 @@ test("an interrupted open keeps live updates paused and rejects concurrent sync"
     e.api.tabs.create=()=>new Promise(resolve=>{finishCreate=resolve;});
     await e.send("status");
     const opening=e.send("open-saved-in-current",{savedBrowserId:"saved",windowId:7});
-    for(let i=0;i<100 && !finishCreate;i++) await tick();
+    await until(()=>finishCreate);
     assert.ok(finishCreate); assert.equal(e.data.liveSharing,false); assert.ok(e.data.openHereGuard);
     for (const action of ["sync-current","update-elsewhere"]) {
         assert.match((await e.send(action,{windowId:7})).error,/finish opening/);
@@ -709,13 +713,13 @@ test("a new open waits for both older recovery handlers to finish clearing their
     e.server.itemRevision="revision"; e.server.tabs=[{url:"https://one.test/"}];
     const first=e.send("link-current",{windowId:7,savedBrowserId:"saved",confirmInterruptedOpen:true});
     const second=e.send("link-current",{windowId:7,savedBrowserId:"saved",confirmInterruptedOpen:true});
-    for(let i=0;i<100 && clearCount<2;i++) await tick();
+    await until(()=>clearCount>=2);
     assert.equal(clearCount,2);
     const opening=e.send("open-saved-in-current",{savedBrowserId:"saved",windowId:7});
     for(let i=0;i<10;i++) await tick();
     assert.equal(finishCreate,undefined); assert.equal(e.data.openHereGuard,guard);
     releaseClears(); await Promise.all([first,second]);
-    for(let i=0;i<100 && !finishCreate;i++) await tick();
+    await until(()=>finishCreate);
     assert.ok(finishCreate); assert.ok(e.data.openHereGuard); assert.notEqual(e.data.openHereGuard,guard);
     finishCreate({id:1}); assert.equal((await opening).linked,true);
 });
@@ -728,7 +732,7 @@ test("opening waits for an older live snapshot and suppresses snapshots until re
     await e.send("status"); e.clearTimers(); e.blockLive();
     e.api.tabs.onCreated.listeners[0]();
     const oldSnapshot=e.runTimer();
-    for(let i=0;i<100 && !e.calls.some(call=>call.body.action==="snapshot" && call.body.live);i++) await tick();
+    await until(()=>e.calls.some(call=>call.body.action==="snapshot" && call.body.live));
     assert.ok(e.calls.some(call=>call.body.action==="snapshot" && call.body.live));
     const opening=e.send("open-saved-in-current",{savedBrowserId:"saved",windowId:7});
     for(let i=0;i<10;i++) await tick();
@@ -747,7 +751,7 @@ test("opening waits for an earlier manual sync before changing the destination",
     e.api.tabs.get=async()=>({id:1,status:"complete",url:"https://one.test/"});
     e.blockManual();
     const oldSync=e.send("sync-current",{windowId:7});
-    for(let i=0;i<100 && !e.calls.some(call=>call.body.action==="sync-current");i++) await tick();
+    await until(()=>e.calls.some(call=>call.body.action==="sync-current"));
     assert.ok(e.calls.some(call=>call.body.action==="sync-current"));
     const opening=e.send("open-saved-in-current",{savedBrowserId:"saved",windowId:7});
     for(let i=0;i<10;i++) await tick();
@@ -760,7 +764,7 @@ test("an older live capture completes before relinking or a later manual sync", 
     e.api.windows.get=async id=>({id,type:"normal",incognito:false});
     await e.send("status"); e.clearTimers(); e.blockLive();
     e.api.tabs.onCreated.listeners[0](); const old=e.runTimer();
-    for(let i=0;i<100 && !e.calls.some(call=>call.body.action==="snapshot" && call.body.live);i++) await tick();
+    await until(()=>e.calls.some(call=>call.body.action==="snapshot" && call.body.live));
     const link=e.send("link-current",{windowId:7,savedBrowserId:"new",expectedRevision:"revision"});
     const manual=e.send("sync-current",{windowId:7});
     for(let i=0;i<10;i++) await tick();
@@ -773,15 +777,15 @@ test("closing a window orders forget after an in-flight link and persists failed
     const gate=new Promise(resolve=>{releaseGet=resolve;});
     e.api.windows.get=async id=>{waiting=true;await gate;return {id,type:"normal",incognito:false};};
     const linking=e.send("link-current",{windowId:7,savedBrowserId:"saved",expectedRevision:"revision"});
-    for(let i=0;i<100 && !waiting;i++) await tick();
+    await until(()=>waiting);
     assert.equal(waiting,true); e.api.windows.onRemoved.listeners[0](7); releaseGet();
     await linking;
-    for(let i=0;i<100 && !e.calls.some(call=>call.body.action==="forget-window");i++) await tick();
+    await until(()=>e.calls.some(call=>call.body.action==="forget-window"));
     const actions=e.calls.filter(call=>["link-current","forget-window"].includes(call.body.action));
     assert.deepEqual(actions.map(call=>call.body.action),["link-current","forget-window"]);
     assert.equal(actions[0].body.windows.length,0,"a closing window cannot be linked by stale metadata");
     e.data.enabled=false; e.api.windows.onRemoved.listeners[0](9);
-    for(let i=0;i<100 && !e.data.warpClosedWindows?.ids.includes(9);i++) await tick();
+    await until(()=>e.data.warpClosedWindows?.ids.includes(9));
     assert.ok(e.data.warpClosedWindows.ids.includes(9));
     e.data.enabled=true; await e.api.alarms.onAlarm.listeners[0]({name:"connection"});
     assert.ok(e.calls.some(call=>call.body.action==="forget-window" && call.body.windowId===9));
@@ -797,7 +801,7 @@ test("an admitted sync cannot enter after opening starts during its guard read",
     e.api.tabs.get=async()=>({id:1,status:"complete",url:"https://one.test/"});
     block=true;
     const earlySync=e.send("sync-current",{windowId:7});
-    for(let i=0;i<100 && !blocked;i++) await tick();
+    await until(()=>blocked);
     assert.equal(blocked,true);
     const opening=e.send("open-saved-in-current",{savedBrowserId:"saved",windowId:7});
     for(let i=0;i<10;i++) await tick();
@@ -805,7 +809,7 @@ test("an admitted sync cannot enter after opening starts during its guard read",
     releaseRead();
     assert.match((await earlySync).error,/finish opening/);
     assert.equal(e.calls.some(call=>call.body.action==="sync-current"),false);
-    for(let i=0;i<100 && !finishCreate;i++) await tick();
+    await until(()=>finishCreate);
     assert.ok(finishCreate);
     finishCreate({id:1});
     assert.equal((await opening).linked,true);

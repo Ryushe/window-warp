@@ -1,4 +1,7 @@
-# Window Warp 0.1.9 — draft
+# Window Warp 0.1.9
+
+**Update the browser extension too.** The 0.1.9 app only connects to the 0.1.9
+extension. Browser sync pauses while one of them is still 0.1.8.
 
 Open saved workspaces from the new searchable launcher. Mark up to eight
 favorites and arrange their order, then hold the workspace shortcut and release
@@ -48,26 +51,44 @@ The Linux build guide includes a local Arch package recipe and distribution-
 specific Debian build instructions. KWin companion packages must match the
 target KWin version.
 
-## Windows
+## Downloads
 
-Install or update from the Microsoft Store. Availability follows certification.
-Moving windows to another desktop and switching to it now work on Windows 11 26H2.
-Tested on Windows 11 26H2 with two displays.
+### Windows
 
-## KDE Plasma (Linux)
+- Install or update from the [Microsoft Store](https://apps.microsoft.com/detail/9NVBS6W8RV54).
+  This update appears there once Microsoft certifies it. Moving windows to another
+  desktop and switching to it now work on Windows 11 26H2. Tested on Windows 11
+  26H2, x64, with two displays.
 
-- **Linux Mint 22.2, amd64:** the Debian package targets KDE Plasma 5 on
-  Wayland with KWin `4:5.27.11-0ubuntu3`. It is not a universal Linux package
-  and does not support Mint's Cinnamon desktop.
-- **Arch Linux, x86_64:** the package supports KDE Plasma 6.8.4 on Wayland and
-  was built against KWin `6.8.4-3`. Shortcuts stay paused on any other KWin
-  package, including other builds of 6.8.4; rebuild Window Warp for that version.
+### KDE Plasma (Linux)
+
+- **Arch Linux, x86_64:** `window-warp-0.1.9-1-x86_64.pkg.tar.zst` is for KDE
+  Plasma 6.8.4 on Wayland, built against KWin `6.8.4-3`. Shortcuts stay paused on
+  any other KWin package, including other builds of 6.8.4; rebuild Window Warp for
+  that version.
+- **Linux Mint 22.2, amd64:** `window-warp_0.1.9_linuxmint22.2_amd64.deb` is for
+  KDE Plasma 5 on Wayland with KWin `4:5.27.11-0ubuntu3`. It is not a universal
+  Linux package and does not support Mint's Cinnamon desktop.
 - **Other distributions:** no tested package yet.
+- `SHA256SUMS-0.1.9.txt` has the checksums of both packages.
 
-## Browser extensions
+From the download directory, for Arch:
 
-The [Firefox add-on listing](https://addons.mozilla.org/en-US/firefox/addon/window-warp/)
-is available. The 0.1.9 add-on update must be approved and publicly available
-before the desktop update is released; mixed 0.1.8 and 0.1.9 desktop/extension
-versions cannot connect. Chromium development builds can be prepared from
-Settings; a Chrome Web Store listing is not yet available.
+```sh
+sudo pacman -U ./window-warp-0.1.9-1-x86_64.pkg.tar.zst
+```
+
+For Linux Mint:
+
+```sh
+sudo apt install ./window-warp_0.1.9_linuxmint22.2_amd64.deb
+```
+
+Restart the computer after installing if Window Warp says its KWin companion is
+not active.
+
+### Browser extensions
+
+- **Firefox:** get 0.1.9 from [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/window-warp/).
+- **Chromium:** there is no Chrome Web Store listing yet. Development builds can be
+  prepared from Settings.

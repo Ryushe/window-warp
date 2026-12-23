@@ -4,7 +4,7 @@
 - **Linux:** Build and test distribution-specific KDE Plasma packages. Debian/Ubuntu
   and the local Arch recipe have separate build paths; publish only combinations
   that have passed their own installation and runtime checks.
-- **Browser extensions:** Firefox Add-ons is packaged for manual submission below. Chrome
+- **Browser extensions:** Firefox Add-ons updates are submitted automatically, as described below. Chrome
   Web Store distribution is pending.
 
 ## GitHub release layout
@@ -39,15 +39,29 @@ distribution is MIT-licensed; its license notice is
 `desktop/browser-extension/FIREFOX-LICENSE`.
 
 The [Window Warp Firefox add-on](https://addons.mozilla.org/en-US/firefox/addon/window-warp/)
-is published. Upload updates through its Mozilla Add-ons developer dashboard.
+is published.
 
-For a stable GitHub release, `.github/workflows/firefox-addon.yml` checks out
-the release commit, runs the JavaScript checks and tests, assembles the Firefox
-extension, runs Mozilla's `web-ext lint`, and saves an unsigned ZIP as an Actions
-artifact for manual submission. It does not upload, sign, or submit the add-on.
-No Mozilla API credentials are required to build the ZIP or submit it manually.
-When extension files change, increase the version in **both** browser manifests
-so prepared development copies can update.
+`.github/workflows/firefox-addon.yml` runs the JavaScript checks and tests,
+assembles the Firefox extension, runs Mozilla's `web-ext lint`, keeps the ZIP as
+an Actions artifact, and submits the extension to the **listed** channel. It runs
+for each **stable** GitHub release, and from the Actions tab on `main` when the
+extension has to be public before the desktop release. Mozilla decides when an
+update becomes public; check the listing or the developer dashboard.
+
+The workflow uses the repository's
+[Actions secrets](https://github.com/Ryushe/window-warp/settings/secrets/actions)
+`AMO_JWT_ISSUER` and `AMO_JWT_SECRET`, from Mozilla's
+[API credentials page](https://addons.mozilla.org/en-US/developers/addon/api/key/).
+Never put their values in the repository or chat. Spaces and line breaks around a
+saved value are ignored.
+
+A version that is already submitted with the same source is skipped. The source
+fingerprint in the version's reviewer notes decides this, so keep it there. A
+version that exists with different source, or in another channel, fails: increase
+the version in **both** browser manifests whenever extension files change, which
+also lets prepared development copies update. The listing's description and
+privacy policy are left alone. Update the release notes for Firefox users in
+`desktop/browser-extension/firefox-amo-metadata.json`.
 
 The desktop app uses the published listing by default and offers a pairing code
 in Settings. `WINDOW_WARP_FIREFOX_ADDON_URL` can override the listing URL at
@@ -58,8 +72,9 @@ The 0.1.9 desktop bridge requires the 0.1.9 Firefox extension. Before publishing
 the desktop update, submit the extension update and verify Mozilla has made it
 public. Version 0.1.8 and 0.1.9 cannot connect across the desktop/extension
 boundary in either direction, so coordinate the rollout and communicate that
-browser sync is unavailable while a user has mixed versions. To prepare the ZIP
-before a stable GitHub release, run the following from `desktop`, replacing the
+browser sync is unavailable while a user has mixed versions. Run the Firefox
+workflow from `main` only when the desktop release is ready to follow. To build
+the ZIP without submitting it, run the following from `desktop`, replacing the
 example path with a new directory that does not exist yet:
 
 ```sh

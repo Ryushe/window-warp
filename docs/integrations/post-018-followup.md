@@ -108,6 +108,11 @@ ABI and distribution-specific package requirements visible.
 - On 2026-12-23 the animations became a beta that starts turned off, so 0.1.9
   looks and behaves like the earlier candidate until someone turns them on. All
   packages were rebuilt from that source.
+- Mozilla refused the saved API key in November because the secret was stored with
+  a stray line break. The Firefox workflow and `firefox-release.mjs` now trim both
+  values, a read-only check returned HTTP 200, and the workflow submits again.
+- GitHub's Linux check failed once on a browser-extension test that waited a fixed
+  number of turns for WebCrypto. Those tests now wait up to ten seconds instead.
 - Installing the Arch package while a container runs another KWin leaves the
   companion off until `kwin-companion-manager reconcile` or a restart, because
   the manager sees that compositor in `/proc`.

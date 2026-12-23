@@ -37,6 +37,8 @@ export async function sourceFingerprint(directory) {
 }
 
 export function authorization(apiKey, apiSecret, now = Math.floor(Date.now() / 1000)) {
+    // A key pasted into GitHub with a stray space or line break signs a token Mozilla rejects.
+    apiKey = apiKey?.trim(); apiSecret = apiSecret?.trim();
     if (!apiKey || !apiSecret) throw new Error("Set both AMO_JWT_ISSUER and AMO_JWT_SECRET in GitHub Actions secrets.");
     const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
     const body = `${encode({alg:"HS256",typ:"JWT"})}.${encode({iss:apiKey,jti:randomUUID(),iat:now,exp:now+60})}`;

@@ -13,11 +13,21 @@ const response = (status, body) => ({status, ok:status >= 200 && status < 300, j
 const args = {id:"window-warp@ryushe.local",version:"0.1.8",fingerprint:"a".repeat(64),apiKey:"test-key",apiSecret:"test-secret"};
 const listed = (fingerprint = args.fingerprint, status = "public") => ({channel:"listed",file:{status},approval_notes:`Reviewer notes\n\nWindow Warp source SHA-256: ${fingerprint}`});
 
-test("Firefox release workflow packages for manual submission without uploading", async () => {
+test("Firefox release workflow checks Mozilla before it uploads, and only from main or a stable release", async () => {
     const workflow=await fs.readFile(new URL("../../.github/workflows/firefox-addon.yml",import.meta.url),"utf8");
-    assert.match(workflow,/web-ext build/);
+    const at=text=>{const index=workflow.indexOf(text); assert.ok(index>0,text); return index;};
+    assert.ok(at("npm test")<at("web-ext lint") && at("web-ext lint")<at("firefox-release.mjs plan") && at("firefox-release.mjs plan")<at("web-ext sign"));
+    assert.match(workflow,/if: steps\.version\.outputs\.submit == 'true'/);
+    assert.match(workflow,/workflow_dispatch' && github\.ref == 'refs\/heads\/main'/);
+    assert.match(workflow,/release' && !github\.event\.release\.prerelease/);
     assert.match(workflow,/actions\/upload-artifact/);
-    assert.doesNotMatch(workflow,/web-ext sign|firefox-release\.mjs\s+(?:plan|policy)|AMO_JWT_/);
+});
+
+test("a Mozilla key saved with a stray line break still works", () => {
+    const signed=authorization(" user:1:2\n","secret\r\n",1000).split(" ")[1].split(".");
+    assert.equal(JSON.parse(Buffer.from(signed[1],"base64url")).iss,"user:1:2");
+    assert.equal(signed[2],createHmac("sha256","secret").update(`${signed[0]}.${signed[1]}`).digest("base64url"));
+    assert.throws(()=>authorization("\n","secret"),/Set both/);
 });
 
 async function temporary(t) {
