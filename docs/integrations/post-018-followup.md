@@ -2,7 +2,7 @@
 
 - **Status:** 0.1.9 candidate checkpoint. Private KDE, Linux package and
   on-screen Windows tests passed on 2026-12-22, apart from the two injected-input
-  limits below; physical-key, signed MSIX and release gates remain open.
+  limits below. The user approved the 0.1.9 release on 2026-12-23.
 - **Base:** `v0.1.8` (`555b9f7`); prior follow-up checkpoint `adf1578`.
 - **Working ref:** `codex/window-warp-018-followup` in the attached worktree.
 - **Implementation checkpoint:** `cb8ee25`; sync-hotkey feedback and targeted
@@ -107,7 +107,11 @@ ABI and distribution-specific package requirements visible.
   scripts. Both are fixed.
 - On 2026-12-23 the animations became a beta that starts turned off, so 0.1.9
   looks and behaves like the earlier candidate until someone turns them on. All
-  packages were rebuilt from that source.
+  packages were rebuilt from that source and passed on 2026-12-23: the Arch
+  package on KWin 6.8.4-3 (quick popup, gestures with `--desktops`, `--opening`,
+  `--motion`, companion loss, combined run) and the Mint package on KWin 5.27.11
+  (the same groups, live and virtual-desktop scripts). Both also passed upgrade
+  from 0.1.8 and removal. 553 JavaScript and 245 Windows Rust tests passed.
 - Mozilla refused the saved API key in November because the secret was stored with
   a stray line break. The Firefox workflow and `firefox-release.mjs` now trim both
   values, a read-only check returned HTTP 200, and the workflow submits again.
