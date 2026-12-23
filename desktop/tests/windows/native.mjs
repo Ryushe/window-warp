@@ -514,14 +514,19 @@ try {
         await wait("!document.querySelector('#workspaces-page').hidden", 'workspace section becomes visible',5000);
         assert.equal(await evaluate("document.querySelector('#workspaces-page').hidden"),false);
         if (workspaceSlow) {
-            await wait("!document.querySelector('#workspace-capture-pending').hidden", 'workspace capture starts',3000);
+            // The draft opens at once; the slow browser's URLs load inside it.
+            await wait("!document.querySelector('#workspace-editor').hidden && !document.querySelector('#workspace-tabs-loading').hidden", 'draft opens while browser tabs are still loading',3000);
             report.workspaceOpenMs = Date.now()-captureStarted;
             assert.ok(report.workspaceOpenMs < 3000,`The workspace screen took ${report.workspaceOpenMs} ms to appear`);
             await press(21);
             await wait("window.__workspaceStarts.length >= 2", 'another capture shortcut starts while tabs are still loading',4000);
+            await wait("!document.querySelector('#workspace-recapture').hidden", 'a second capture asks before replacing the open draft',10000);
+            await click('#workspace-recapture-confirm');
+            await wait("document.querySelector('#workspace-recapture').hidden && !document.querySelector('#workspace-editor').hidden", 'the second capture replaces the draft',30000);
+            checks.push('Win+Y opens a draft within 3 seconds while a browser is slow, and a second capture asks before replacing it');
         }
         await wait("!document.querySelector('#workspace-editor').hidden", 'new workspace draft',30000);
-        await wait("document.querySelector('#workspace-capture-pending').hidden", 'workspace capture completes',30000);
+        await wait("document.querySelector('#workspace-capture-pending').hidden && document.querySelector('#workspace-tabs-loading').hidden", 'workspace capture completes',60000);
         assert.equal(await evaluate("document.querySelector('#workspace-hotkey-choice').hidden"),true);
         assert.equal((await invoke('get_workspaces')).profiles.length,0);
         const fixtureItem = `[...document.querySelectorAll('.workspace-item')].find(card=>card.querySelector('.window-title').textContent===${JSON.stringify(marker + '-0')})`;
@@ -530,11 +535,13 @@ try {
         await native('focus',{window:fixture.windows[0]});
         await native('click_events');
         await click('#add-workspace-window');
+        await click('#workspace-pick-on-screen');
         await until(()=>native('picker_click',{window:fixture.windows[0]}).catch(()=>false), Boolean, 'the picker covers the fixture window',10000);
         await wait(`${fixtureItem}.querySelector('.include-window').checked`, 'choosing a window adds it back to the draft',10000);
         assert.deepEqual(await native('click_events'),[], 'the picker must consume the selection click');
         await native('focus',{window:fixture.windows[0]});
         await click('#add-workspace-window');
+        await click('#workspace-pick-on-screen');
         await until(()=>native('picker_escape').catch(()=>false),Boolean,'picker receives Escape',10000);
         await wait("!document.querySelector('#add-workspace-window').disabled", 'cancelled picker returns to the editor',10000);
         checks.push('click-to-add consumes the selection click, restores an excluded window, and cancels with Escape');
@@ -768,8 +775,8 @@ try {
                 await native("key_up").catch(()=>{});
             }
         }
-        if (switchFailures.length) throw new AggregateError(switchFailures,"Alternating shortcut acceptance failed: " + switchFailures.map(error=>String(error)).join("; "));
-        checks.push("eight alternating Super+F22/F23 presses switch between separate fixture processes in order, at 80 ms and zero spacing, with Win held or released between presses");
+        // Report this at the end: the remaining checks do not depend on it.
+        if (!switchFailures.length) checks.push("eight alternating Super+F22/F23 presses switch between separate fixture processes in order, at 80 ms and zero spacing, with Win held or released between presses");
         await invoke("set_enabled", {enabled:false});
         await invoke("save_config", {config:overlapConfig});
         await invoke("set_enabled", {enabled:true});
@@ -806,6 +813,7 @@ try {
         checks.push("held Super app shortcut opens its radial and closes on release");
         report.fastErrors = await evaluate("window.__fastErrors");
         await evaluate("if(window.__fastErrorStop)window.__fastErrorStop()");
+        if (switchFailures.length) throw new AggregateError(switchFailures,"Alternating shortcut acceptance failed: " + switchFailures.map(error=>String(error)).join("; "));
         assert.deepEqual(report.fastErrors, [], "fast app shortcuts must not emit native errors");
         assert.deepEqual(report.fastTaps, Array(10).fill(true), "every fast app shortcut must focus its owned target");
         checks.push("ten rapid Super+F22 app taps focus their owned target");
@@ -1375,8 +1383,14 @@ try {
     await press(18); await paused(true);
 
     await press(18); await paused(false);
+    // The workspace shortcut opens the launcher; capture stays in the editor.
+    const editorWindow = await native("app_window").catch(()=>null);
     await press(20);
-    await wait("!document.querySelector('#workspaces-page').hidden && !document.querySelector('#capture-workspace').disabled", "workspace browser hotkey");
+    await until(()=>native("foreground_state"), state=>state.pid===app.pid && state.window!==editorWindow, "workspace shortcut opens the launcher");
+    await invoke("hide_workspace_launcher");
+    await invoke("show_editor",{appMatch:null});
+    await click("#show-workspaces");
+    await wait("!document.querySelector('#workspaces-page').hidden && !document.querySelector('#capture-workspace').disabled", "workspaces page");
     await click("#capture-workspace");
     await wait("!document.querySelector('#workspace-editor').hidden", "workspace capture",60000);
     const selected = await evaluate(`(() => {let count=0;document.querySelectorAll('.workspace-item').forEach(card=>{const keep=card.querySelector('.window-title').textContent.startsWith(${JSON.stringify(marker)});const input=card.querySelector('.include-window');input.checked=keep;input.dispatchEvent(new Event('change'));if(keep)count++;});return count;})()`);
@@ -1856,6 +1870,10 @@ try {
             legacyItem.launch.program = "";
             legacyItem.captureNote = "Legacy packaged fixture";
             const beforePackageImport = await invoke("get_workspaces");
+            // This fixture wrote the store directly. The editor refuses to save
+            // over changes it has not loaded, so give it the current store.
+            await cdp("Page.reload");
+            await wait("document.querySelectorAll('.binding').length > 0 && typeof window.reviewImportedWorkspace === 'function'", "reloaded editor for package review");
             await evaluate(`window.reviewImportedWorkspace(${JSON.stringify(legacy)})`);
             assert.equal(await evaluate("document.querySelector('[data-launch=program]').value"),calculatorId);
             assert.deepEqual(await invoke("get_workspaces"),beforePackageImport,"Resolution must only prepare a review draft");

@@ -49,6 +49,7 @@ function fixture(bindings, legacy = false, settings = {mainMonitor: 1, burnerMon
         workspace.clientArea = (_, index) => outputs[index].geometry;
         workspace.sendClientToScreen = (win, index) => { win.screen = index; moved(win,outputs[index]); };
         window.screen = 1;
+        window.desktop = 1; window.desktops = [1];
     }
     const shortcuts = new Map();
     const calls = [];
@@ -117,8 +118,9 @@ function controlRetile(f, direction, completed) {
     });
     dispatch();
 }
-function controlRequest(f, command) {
-    let dispatch, result;
+function controlRequest(f, command) { return controlSession(f)(command); }
+function controlSession(f) {
+    let dispatch, result, command;
     vm.runInNewContext(controlSource, {
         workspace:f.workspace, WARP_CONTROL:{service:"fixture",token:"owned",action:"dispatch",ownPid:999}, Warp:f.warp,
         Date:{now:()=>f.clock.now}, print:()=>{},
@@ -129,9 +131,12 @@ function controlRequest(f, command) {
             else if(method==="Reply") result=JSON.parse(args.at(-1));
         }
     });
-    dispatch();
-    assert.ok(result,"KWin must reply to the control request");
-    return clone(result);
+    return next=>{
+        command=next; result=undefined;
+        dispatch();
+        assert.ok(result,"KWin must reply to the control request");
+        return clone(result);
+    };
 }
 
 for (const legacy of [false,true]) test(`pointer area selects the output that owns a shared boundary pixel on Plasma ${legacy ? 5 : 6}`, () => {
@@ -162,6 +167,36 @@ for (const legacy of [false,true]) test(`radial placement is acknowledged only a
     assert.equal(controlRequest(f,{kind:"show-radial",bounds:target}).result,true);
     assert.deepEqual(clone(picker.activities),[]);
     assert.equal(f.workspace.currentActivity,"current-activity");
+});
+for (const legacy of [false,true]) test(`radial returns under the pointer when KWin applies its default position late on Plasma ${legacy ? 5 : 6}`, () => {
+    const f=fixture([],legacy);
+    const target={x:-1600,y:300,width:260,height:260}, centered={x:300,y:300,width:260,height:260};
+    const handlers=[]; let frame=centered, writes=0;
+    const picker={internalId:"picker",pid:999,caption:"Window Warp Picker",desktops:[],activities:[],
+        frameGeometryChanged:{connect:handler=>handlers.push(handler)},
+        get frameGeometry() { return frame; },
+        set frameGeometry(value) { writes++; frame={...value}; handlers.forEach(handler=>handler()); }};
+    f.workspace.stackingOrder.push(picker);
+    const send=controlSession(f);
+    const late=value=>{ frame={...value}; handlers.forEach(handler=>handler()); };
+    assert.equal(send({kind:"show-radial",bounds:target}).result,false);
+    assert.equal(send({kind:"show-radial",bounds:target}).result,true);
+    assert.equal(handlers.length,1,"Repeated requests share one watcher");
+    // The app has stopped asking by the time its window acknowledges the default.
+    late(centered);
+    assert.deepEqual(clone(picker.frameGeometry),target);
+    // A later request moves the same picker, and the old bounds are forgotten.
+    const second={...target,x:-900};
+    send({kind:"show-radial",bounds:second});
+    late(centered);
+    assert.deepEqual(clone(picker.frameGeometry),second);
+    // KWin refusing the size ends in a bounded number of attempts.
+    writes=0;
+    for(let i=0;i<50;i++) late({...second,width:400});
+    assert.ok(writes<=8,`Expected bounded corrections, got ${writes}`);
+    picker.deleted=true; writes=0;
+    late(centered);
+    assert.equal(writes,0,"A closed picker is left alone");
 });
 test("KWin workspace snapshots include windows on other virtual desktops", () => {
     const f=fixture([]);
@@ -517,8 +552,9 @@ for (const legacy of [false,true]) test(`named monitors continue to select the s
 });
 
 test("native editor focus selects only this process's normal window and reports mapping delays", () => {
-    const owned = {pid:42,normalWindow:true};
-    let windows = [{pid:42,normalWindow:false},{pid:7,normalWindow:true},owned];
+    const owned = {pid:42,normalWindow:true,caption:"Window Warp"};
+    const others = ["Window Warp sync","Window Warp Picker","Window Warp Workspaces"].map(caption=>({pid:42,normalWindow:true,caption}));
+    let windows = [{pid:42,normalWindow:false},{pid:7,normalWindow:true},...others,owned];
     const focused = [], replies = [];
     let dispatch;
     vm.runInNewContext(controlSource, {
@@ -536,9 +572,9 @@ test("native editor focus selects only this process's normal window and reports 
     assert.deepEqual(focused,[owned]);
     assert.equal(owned.desktops[0].id,"current", "the editor follows the current desktop");
     assert.deepEqual(replies.at(-1),{result:true});
-    windows = windows.slice(0,2);
+    windows = windows.slice(0,-1);
     dispatch();
-    assert.equal(focused.length,1);
+    assert.equal(focused.length,1, "the sync notice is never focused in the editor's place");
     assert.deepEqual(replies.at(-1),{result:false});
 });
 
@@ -637,17 +673,108 @@ test("odd-width tiling covers the entire usable width", () => {
 });
 test("app matching is exact, cycles instances, and restores a minimized app", () => {
     const f = fixture([{ label: "Firefox", shortcut: "Super+F", action: "focus-app", appMatch: "FIREFOX" }]);
-    const second = { ...f.window, internalId: "b", minimized: true, desktops: ["desktop-2"] };
+    const second = { ...f.window, internalId: "b", minimized: true };
     const unrelated = { ...f.window, internalId: "c", resourceClass: "firefox-helper", desktopFileName: "other" };
     f.workspace.stackingOrder = [unrelated, f.window, second];
     f.trigger("Firefox");
     assert.equal(f.workspace.activeWindow, second);
     assert.equal(second.minimized, false);
-    assert.equal(f.workspace.currentDesktop, "desktop-2");
     f.trigger("Firefox");
     assert.equal(f.workspace.activeWindow, f.window);
     assert.equal(f.shortcuts.get("Window Warp: Firefox").key, "Meta+F");
 });
+for (const legacy of [false,true]) {
+    const plasma = legacy ? 5 : 6;
+    const active = f => legacy ? f.workspace.activeClient : f.workspace.activeWindow;
+    const activate = (f, window) => { if (legacy) f.workspace.activeClient = window; else f.workspace.activeWindow = window; };
+    function desktops(bindings) {
+        const f = fixture(bindings, legacy);
+        const all = legacy ? [1, 2] : [{id:"desk-a", name:"Work"}, {id:"desk-b", name:"Research"}];
+        const put = (window, ...numbers) => Object.assign(window, {desktop:numbers.at(-1), desktops:numbers.map(number => all[number - 1])});
+        const make = (id, ...numbers) => put({...f.window, frameGeometry:clone(f.window.frameGeometry), internalId:id}, ...numbers);
+        put(f.window, 1);
+        f.workspace.currentDesktop = all[0];
+        return {f, make, go:number => { f.workspace.currentDesktop = all[number - 1]; }, on:number => f.workspace.currentDesktop === all[number - 1]};
+    }
+    const app = (action, extra = {}) => ({label:"Firefox", shortcut:"Super+F", action, appMatch:"firefox", mainMonitorAction:"focus-last", ...extra});
+    for (const action of ["focus-app", "pull-app"]) {
+        test(`${action} only sees windows on the current desktop on Plasma ${plasma}`, () => {
+            const {f, make, go, on} = desktops([app(action)]);
+            const other = make("b", 2), notes = {...make("notes", 1), resourceClass:"notes", desktopFileName:"notes"};
+            f.workspace.stackingOrder = [f.window, notes, other]; // The other desktop's window was used last.
+            activate(f, notes);
+            f.trigger("Firefox");
+            assert.equal(active(f), f.window);
+            assert.ok(on(1), "the shortcut must not switch desktops");
+            go(2); activate(f, null);
+            f.trigger("Firefox");
+            assert.equal(active(f), other);
+            assert.ok(on(2));
+        });
+        test(`${action} does nothing when the app is only on another desktop on Plasma ${plasma}`, () => {
+            const {f, make, on} = desktops([app(action)]);
+            const notes = {...make("notes", 1), resourceClass:"notes", desktopFileName:"notes"}, other = make("b", 2);
+            other.minimized = true;
+            f.workspace.stackingOrder = [notes, other]; activate(f, notes);
+            const before = clone(other.frameGeometry);
+            f.trigger("Firefox");
+            assert.equal(active(f), notes);
+            assert.ok(on(1));
+            assert.equal(other.minimized, true);
+            assert.deepEqual(clone(other.frameGeometry), before);
+            assert.match(String(f.errors.at(-1)), /No matching app window is open on this desktop|no open window/);
+        });
+        test(`${action} still reaches a window shown on every desktop on Plasma ${plasma}`, () => {
+            const {f, make, go, on} = desktops([app(action)]);
+            const pinned = Object.assign(make("b", 1), {onAllDesktops:true, desktops:[]});
+            const notes = {...make("notes", 2), resourceClass:"notes", desktopFileName:"notes"};
+            f.workspace.stackingOrder = [pinned, notes]; go(2); activate(f, notes);
+            f.trigger("Firefox");
+            assert.equal(active(f), pinned);
+            assert.ok(on(2));
+        });
+    }
+    test(`a window on several desktops is focused without leaving the current one on Plasma ${plasma}`, () => {
+        const {f, make, go, on} = desktops([app("focus-app")]);
+        const shared = make("b", 1, 2);
+        f.workspace.stackingOrder = [shared]; go(2); activate(f, null);
+        f.trigger("Firefox");
+        assert.equal(active(f), shared);
+        assert.ok(on(2));
+    });
+    test(`focus-last does not follow the previous window to another desktop on Plasma ${plasma}`, () => {
+        const {f, make, on} = desktops([app("pull-app")]);
+        const notes = {...make("notes", 1), resourceClass:"notes", desktopFileName:"notes"};
+        f.workspace.stackingOrder = [f.window, notes]; activate(f, notes);
+        f.trigger("Firefox");
+        assert.equal(active(f), f.window);
+        Object.assign(notes, {desktop:2, desktops:[legacy ? 2 : {id:"desk-b", name:"Research"}]});
+        f.trigger("Firefox");
+        assert.equal(active(f), f.window);
+        assert.ok(on(1));
+    });
+    test(`pull brings back the last window pushed on the current desktop on Plasma ${plasma}`, () => {
+        const {f, make, go, on} = desktops([push, pull]);
+        const other = make("b", 2);
+        f.workspace.stackingOrder = [f.window, other];
+        const first = clone(f.window.frameGeometry), second = clone(other.frameGeometry);
+        f.trigger("Push");
+        go(2); activate(f, other);
+        f.trigger("Push");
+        const pushed = clone(other.frameGeometry);
+        go(1); activate(f, f.window);
+        f.trigger("Pull");
+        assert.deepEqual(clone(f.window.frameGeometry), first);
+        assert.deepEqual(clone(other.frameGeometry), pushed, "the other desktop stays as it was");
+        assert.ok(on(1));
+        f.trigger("Pull");
+        assert.deepEqual(clone(other.frameGeometry), pushed, "nothing is left to pull on this desktop");
+        go(2); activate(f, other);
+        f.trigger("Pull");
+        assert.deepEqual(clone(other.frameGeometry), second);
+        assert.ok(on(2));
+    });
+}
 test("one-monitor push tiles the window and does not arm a follow-up", () => {
     const f = fixture([push]);
     f.workspace.screens = [f.left];
@@ -1060,4 +1187,75 @@ for (const legacy of [false,true]) test(`push arms plain retiling and Win+C keep
     f.trigger("Existing");
     assert.equal(f.calls.filter(c=>c[3]==="Retile").length, 0);
     assert.equal(f.window.frameGeometry.height,960);
+});
+
+// KWin applies a queued configure's old position when the client replies.
+function lateConfigure(f, window = f.window) {
+    const listeners = new Set();
+    let rect = clone(window.frameGeometry);
+    Object.defineProperty(window, "frameGeometry", {get:()=>rect, set:value=>{ rect=clone(value); [...listeners].forEach(call=>call()); }});
+    window.frameGeometryChanged = {connect:call=>listeners.add(call), disconnect:call=>listeners.delete(call)};
+    return {listeners, reply:old=>{ window.frameGeometry = old; }};
+}
+for (const legacy of [false, true]) {
+    test(`push stays on the other output when KWin applies the old position late (${legacy ? "Plasma 5" : "Plasma 6"})`, () => {
+        const f = fixture([push], legacy);
+        // Equal outputs keep the size, so KWin sends no new configure.
+        Object.assign(f.right.geometry, {x:0, y:0, width:1920, height:1080});
+        const old = clone(f.window.frameGeometry), queued = lateConfigure(f);
+        f.trigger("Push");
+        const pushed = clone(f.window.frameGeometry);
+        assert.deepEqual(pushed, {x:960, y:0, width:960, height:1080});
+        f.tick(19); queued.reply(old);
+        assert.deepEqual(clone(f.window.frameGeometry), pushed);
+        assert.deepEqual(f.errors, []);
+    });
+}
+test("a kept placement never fights the user", () => {
+    const f = fixture([push]);
+    Object.assign(f.right.geometry, {x:0, y:0, width:1920, height:1080});
+    const old = clone(f.window.frameGeometry), queued = lateConfigure(f);
+    f.trigger("Push");
+    const elsewhere = {x:300, y:40, width:960, height:1080};
+    queued.reply(elsewhere);
+    assert.deepEqual(clone(f.window.frameGeometry), elsewhere, "another position is someone else's move");
+    f.window.move = true; queued.reply(old);
+    assert.deepEqual(clone(f.window.frameGeometry), old, "a drag is never undone");
+    f.window.move = false; f.window.frameGeometry = elsewhere;
+    f.tick(1001); queued.reply(old);
+    assert.deepEqual(clone(f.window.frameGeometry), old, "an old placement expires");
+});
+test("only the latest placed window is watched", () => {
+    const f = fixture([push]);
+    const first = lateConfigure(f);
+    f.trigger("Push");
+    assert.equal(first.listeners.size, 1);
+    const other = {...f.window, internalId:"b", output:f.left, frameGeometry:{x:-900, y:20, width:500, height:400}};
+    const second = lateConfigure(f, other);
+    f.workspace.stackingOrder.push(other); f.workspace.activeWindow = other;
+    f.trigger("Push");
+    assert.equal(first.listeners.size, 0);
+    assert.equal(second.listeners.size, 1);
+});
+
+test("Warp marks a window only while it moves it, and always takes the mark off again", () => {
+    const f = fixture([push, pull]);
+    f.window.skipsCloseAnimation = false;
+    f.trigger("Push");
+    assert.equal(f.window.skipsCloseAnimation, true, "marked before its geometry changes");
+    assert.equal(f.window.frameGeometry.x, 540);
+    f.tick(1100);
+    assert.equal(f.window.skipsCloseAnimation, false);
+    // An app that skips its own closing animation keeps doing so.
+    f.window.skipsCloseAnimation = true;
+    f.trigger("Pull");
+    f.tick(1100);
+    assert.equal(f.window.skipsCloseAnimation, true);
+    assert.deepEqual(f.errors, []);
+});
+
+test("Warp's own light on the desktop is never treated as a window", () => {
+    const f = fixture([push]);
+    for (const caption of ["Window Warp trail", "Window Warp portal", "Window Warp portal front"]) f.workspace.stackingOrder.push({ ...f.window, internalId: caption, caption });
+    assert.deepEqual([...f.warp.windows()].map(w => w.internalId).join(), "a");
 });

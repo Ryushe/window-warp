@@ -232,11 +232,38 @@ impl Drop for PickerView {
             false
         };
         if owned {
-            if let Some(window) = self.app.get_webview_window("radial") {
-                let _ = window.hide();
-            }
+            // The page draws the menu back into the portal.
+            let _ = self.app.emit_to("radial", "radial-view", None::<View>);
+            close(&self.app);
         }
     }
+}
+/// KDE fades the menu out itself, and there it must not outlive the gesture:
+/// the window underneath gets focus back once the menu is gone.
+#[cfg(not(windows))]
+fn close(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("radial") {
+        let _ = window.hide();
+    }
+}
+/// The menu never takes focus here, so it can finish closing on its own.
+#[cfg(windows)]
+fn close(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(130));
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            // Another gesture may have opened it again. Holding the view keeps
+            // the next one from showing it before this has hidden it.
+            let Ok(view) = VIEW.lock() else { return };
+            if view.is_none() {
+                if let Some(window) = handle.get_webview_window("radial") {
+                    let _ = window.hide();
+                }
+            }
+        });
+    });
 }
 
 pub struct Picker {

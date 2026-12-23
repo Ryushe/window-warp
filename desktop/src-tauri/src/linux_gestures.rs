@@ -1234,16 +1234,19 @@ mod sync_tests {
         let start = Instant::now();
         let mut sync = SyncGesture::default();
         sync.down(1, start);
-        sync.release(1, start + Duration::from_millis(10), false);
-        sync.down(2, start + Duration::from_millis(361));
-        sync.release(2, start + Duration::from_millis(400), false);
+        let first_up = start + Duration::from_millis(10);
+        sync.release(1, first_up, false);
+        let second_down = first_up + SYNC_DOUBLE_WINDOW + Duration::from_millis(1);
+        sync.down(2, second_down);
+        let second_up = second_down + Duration::from_millis(39);
+        sync.release(2, second_up, false);
+        assert_eq!(sync.take_due(second_up), Some(SyncAction::Workspace));
         assert_eq!(
-            sync.take_due(start + Duration::from_millis(400)),
-            Some(SyncAction::Workspace)
+            sync.take_due(second_up + SYNC_DOUBLE_WINDOW - Duration::from_millis(1)),
+            None
         );
-        assert_eq!(sync.take_due(start + Duration::from_millis(749)), None);
         assert_eq!(
-            sync.take_due(start + Duration::from_millis(750)),
+            sync.take_due(second_up + SYNC_DOUBLE_WINDOW),
             Some(SyncAction::Workspace)
         );
     }

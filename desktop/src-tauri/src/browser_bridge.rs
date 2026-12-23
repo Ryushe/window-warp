@@ -1989,7 +1989,10 @@ fn linked_workspace_tab_updates(
                         snapshot.browser == browser_kind
                             && snapshot.client_id == binding.client_id
                             && snapshot.session_id == binding.session_id
-                            && snapshot.windows.iter().any(|window| window.id == binding.window_id)
+                            && snapshot
+                                .windows
+                                .iter()
+                                .any(|window| window.id == binding.window_id)
                     })
                     && has_other_live_item(
                         state,
@@ -2012,7 +2015,14 @@ fn linked_workspace_tab_updates(
             )
             .ok()
             .flatten()?;
-            if has_other_live_item(state, &workspace.id, &saved, &client_id, window_id, Some(browser_kind)) {
+            if has_other_live_item(
+                state,
+                &workspace.id,
+                &saved,
+                &client_id,
+                window_id,
+                Some(browser_kind),
+            ) {
                 conflict = true;
                 return None;
             }
@@ -2876,7 +2886,7 @@ fn reviewed_capture_window<'a>(
     Ok(window)
 }
 
-fn configure_captured_browser_launch(item: &mut WorkspaceItem) -> Result<(), String> {
+pub(crate) fn configure_captured_browser_launch(item: &mut WorkspaceItem) -> Result<(), String> {
     let path = std::path::Path::new(&item.window.path);
     let resolved = path.canonicalize().map_err(|_| "Window Warp cannot find this browser's executable. Use Open here in the extension, or configure the browser in Window Warp.")?;
     if !path.is_absolute() || !resolved.is_file() {
@@ -3395,7 +3405,10 @@ const UNCONFIGURED_TARGET_BROWSER: &str = "Open this workspace in Window Warp, e
 
 fn target_browser_kind_matches(item: &WorkspaceItem, kind: BrowserKind) -> bool {
     is_browser_kind(item, kind)
-        && item.browser.as_ref().is_none_or(|browser| browser.kind == kind)
+        && item
+            .browser
+            .as_ref()
+            .is_none_or(|browser| browser.kind == kind)
 }
 
 fn replace_target_tabs(
@@ -5549,7 +5562,14 @@ fn sync_current_from_extension(
     )?;
     if require_latest_binding
         && state.config.browser_bindings.last().is_some_and(|binding| {
-            has_other_live_item(&state, &destination.0, &binding.saved, client_id, window.id, Some(request.browser))
+            has_other_live_item(
+                &state,
+                &destination.0,
+                &binding.saved,
+                client_id,
+                window.id,
+                Some(request.browser),
+            )
         })
     {
         return Err("Another browser has live updates for this destination. Turn those updates off, then try the sync shortcut again.".into());
@@ -5849,7 +5869,10 @@ mod tests {
         ];
         let warning = restore_warnings(&results).unwrap();
         assert!(warning.contains("Choose the sync destination again."));
-        assert_eq!(warning.matches("Check the selected browser tab.").count(), 1);
+        assert_eq!(
+            warning.matches("Check the selected browser tab.").count(),
+            1
+        );
     }
 
     #[test]
@@ -6581,7 +6604,10 @@ mod tests {
         both.windows.push(second_window);
         let (updates, conflict) = linked_workspace_tab_updates(&workspace, &state, &[both.clone()]);
         assert!(updates.is_empty(), "neither competing writer may be chosen");
-        assert!(conflict, "two responding linked writers still report the live conflict");
+        assert!(
+            conflict,
+            "two responding linked writers still report the live conflict"
+        );
         let mut unconfigured = workspace.clone();
         unconfigured.items[0].browser = None;
         assert!(!linked_workspace_tab_updates(&unconfigured, &state, &[both.clone()]).1);
@@ -6596,13 +6622,21 @@ mod tests {
         other_window.tabs[0].url = "https://uncontested.test/".into();
         both.windows.push(other_window);
         state.config.browser_bindings.push(test_browser_binding(
-            "fixture", "session", 3, "work", &other_item,
+            "fixture",
+            "session",
+            3,
+            "work",
+            &other_item,
         ));
         let mut partial = workspace.clone();
         partial.items.push(other_item);
         let (updates, conflict) = linked_workspace_tab_updates(&partial, &state, &[both]);
         assert!(conflict);
-        assert_eq!(updates.len(), 1, "an unrelated linked item can still update");
+        assert_eq!(
+            updates.len(),
+            1,
+            "an unrelated linked item can still update"
+        );
         assert_eq!(updates[0].index, 1);
         assert_eq!(updates[0].browser.tabs[0].url, "https://uncontested.test/");
 
@@ -6660,9 +6694,16 @@ mod tests {
             "fixture", "session", 1, "work", &saved,
         ));
         state.config.browser_bindings.push(test_browser_binding(
-            "firefox-client", "firefox-session", 2, "work", &saved,
+            "firefox-client",
+            "firefox-session",
+            2,
+            "work",
+            &saved,
         ));
-        state.config.live_clients.insert("firefox-client".into(), true);
+        state
+            .config
+            .live_clients
+            .insert("firefox-client".into(), true);
         state.connections.push(Connection {
             client_id: "firefox-client".into(),
             session_id: "firefox-session".into(),
@@ -6679,11 +6720,17 @@ mod tests {
         let snapshots = [chrome, firefox];
         let (updates, conflict) = linked_workspace_tab_updates(&workspace, &state, &snapshots);
         assert_eq!(updates.len(), 1);
-        assert!(!conflict, "a confirmed different kind is not a writer for this item");
+        assert!(
+            !conflict,
+            "a confirmed different kind is not a writer for this item"
+        );
         state.connections.clear();
         let (updates, conflict) = linked_workspace_tab_updates(&workspace, &state, &snapshots[..1]);
         assert_eq!(updates.len(), 1);
-        assert!(!conflict, "a disconnected client cannot block updates indefinitely");
+        assert!(
+            !conflict,
+            "a disconnected client cannot block updates indefinitely"
+        );
     }
 
     #[test]
@@ -6775,13 +6822,19 @@ mod tests {
         assert_eq!(browser.profile_path, "target-profile");
         assert_eq!(browser.profile_name, "Target");
         assert_eq!(browser.tabs[0].url, "https://example.test/");
-        assert!(target.capture_note.is_empty(), "successful tab sync clears the obsolete setup hint");
+        assert!(
+            target.capture_note.is_empty(),
+            "successful tab sync clears the obsolete setup hint"
+        );
         let changed = serde_json::to_value(&target).unwrap();
         assert!(replace_target_tabs(&mut target, &request, &window).is_err());
         assert_eq!(serde_json::to_value(&target).unwrap(), changed);
         request.expected_revision.clear();
         assert!(replace_target_tabs(&mut target, &request, &window).is_err());
-        target.capture_note = format!("{} Review the launch command.", crate::workspaces::BROWSER_CAPTURE_NOTE);
+        target.capture_note = format!(
+            "{} Review the launch command.",
+            crate::workspaces::BROWSER_CAPTURE_NOTE
+        );
         request.expected_revision = revision(&target).unwrap();
         replace_target_tabs(&mut target, &request, &window).unwrap();
         assert_eq!(target.capture_note, "Review the launch command.");
@@ -7942,7 +7995,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(changed, vec!["a"], "note-only cleanup must be persisted");
-        assert_eq!(saved.profiles[0].items[0].capture_note, "Review the launch command.");
+        assert_eq!(
+            saved.profiles[0].items[0].capture_note,
+            "Review the launch command."
+        );
     }
 
     #[test]

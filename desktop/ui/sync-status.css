@@ -11,3 +11,9 @@ body.review .indicator::before { content: "!"; color: #e4c07a; }
 body.error .indicator::before { content: "!"; color: #e7a097; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .indicator { animation: none; } }
+#tornado { display: none; flex: 0 0 58px; width: 58px; height: 62px; margin: 0 -8px 0 -10px; }
+/* The vortex stands in for the plain indicator while animations are on. */
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-motion="on"] #tornado { display: block; }
+  :root[data-motion="on"] .indicator { display: none !important; }
+}

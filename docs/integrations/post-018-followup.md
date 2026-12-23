@@ -1,6 +1,8 @@
 # Post-0.1.8 launcher, browser and distribution follow-up
 
-- **Status:** 0.1.9 candidate checkpoint; native KDE, package, physical-key and release gates remain open.
+- **Status:** 0.1.9 candidate checkpoint. Private KDE, Linux package and
+  on-screen Windows tests passed on 2026-12-22, apart from the two injected-input
+  limits below; physical-key, signed MSIX and release gates remain open.
 - **Base:** `v0.1.8` (`555b9f7`); prior follow-up checkpoint `adf1578`.
 - **Working ref:** `codex/window-warp-018-followup` in the attached worktree.
 - **Implementation checkpoint:** `cb8ee25`; sync-hotkey feedback and targeted
@@ -59,6 +61,80 @@ ABI and distribution-specific package requirements visible.
 
 ## Evidence
 
+- 2026-12-22 KWin 6.8.4 (Plasma 6.8.4, Qt 6.12.1, Arch) on Nebula: the companion
+  builds unchanged against 6.8.4 and passes its native protocol, gate, window
+  picker and input-order checks. The real app passed these private two-output
+  KWin runs: workspace gestures, quick popup, the combined hold, pointer, retile,
+  resume, reassignment, radial, import and tray run (50 checks), companion loss
+  (23), D-Bus and desktop-entry launch with tray (30), undeclared pointer access
+  (23), Firefox with the live browser bridge (24), and Firefox tiling with
+  overlapping chords (31). Konsole is not installed there, so the terminal runs
+  were not repeated; terminal code is unchanged since 0.1.8.
+- The same runs found and now cover three KDE defects. KWin leaves an already
+  queued configure with the old position when a move keeps the window's size,
+  so the client's reply undid the radial placement (`control.js`) and pushes or
+  other same-size moves made just after a focus change (`warp.js`). Restoring
+  saved browser tabs also failed for windows captured with a desktop entry;
+  `browser_launch` in `workspaces.rs` now resolves the browser's executable.
+- `linux_gestures` had one test that still assumed the older double-press
+  interval. It failed on Linux only and would have stopped CI and both Linux
+  package builds; it now follows `SYNC_DOUBLE_WINDOW`.
+- A clean Arch container build against KWin 6.8.4-3 found two recipe gaps, now
+  fixed in `packaging/arch/PKGBUILD`: KWin 6.8's CMake package needs
+  `vulkan-headers`, and the KWin version is read from the installed package
+  because a container can refuse to run `kwin_wayland`.
+- The candidate packages then passed on their exact targets, installed in private
+  containers. Arch x86_64 with KWin 6.8.4-3: quick popup, workspace gestures,
+  companion loss (23 checks) and the combined run (50). Ubuntu 24.04 userland with
+  KWin `4:5.27.11-0ubuntu3` for the Linux Mint 22.2 package: live window and
+  virtual-desktop scripts, quick popup, gestures, companion loss (23) and the
+  combined run (50). Both packages also passed install, 0.1.8 upgrade and removal,
+  and each build ran 219 Linux Rust tests with one ignored.
+- On 2026-12-22, 551 JavaScript tests and 245 Windows Rust tests passed, with
+  12 Rust tests ignored. Physical keys and a signed MSIX upgrade were not run
+  for this checkpoint.
+- Animations were added after the packages above were built, so those packages do
+  not have them. On KWin 6.8.4 every private KDE group passed with them, along
+  with the new `--opening` and `--motion` runs. On Windows, `flies_real_windows`
+  moved real windows on a hidden desktop: shortcuts took about 12 to 20 ms, and
+  47 ms the first time.
+- Test packages with animations then passed on the same exact targets on
+  2026-12-23, each with 221 Linux Rust tests: quick popup, gestures with
+  `--desktops`, companion loss, the combined run and `--motion`, plus the live
+  and virtual-desktop scripts on Plasma 5.27. On Plasma 5.27 the light first
+  failed to load, because Qt 5 reserves the name `long`, and the trail followed
+  windows out of a portal, because Plasma 5 hides KWin's own windows from
+  scripts. Both are fixed.
+- On 2026-12-23 the animations became a beta that starts turned off, so 0.1.9
+  looks and behaves like the earlier candidate until someone turns them on. All
+  packages were rebuilt from that source.
+- Installing the Arch package while a container runs another KWin leaves the
+  companion off until `kwin-companion-manager reconcile` or a restart, because
+  the manager sees that compositor in `/proc`.
+- The same runs found that `focus-editor` could pick the sync notice while the
+  editor was not mapped yet, which left the notice focused after Win+Y on KDE.
+  `control.js` now waits for the editor itself.
+- KDE shortcuts searched every virtual desktop and switched to the match. App
+  shortcuts, focus-last, the hold radial, pull and workspace capture now only use
+  the current desktop's windows, as Windows app-name shortcuts already did.
+  `--workspace-gestures --desktops` covers this with real key presses: the earlier
+  0.1.9 build fails it by jumping from desktop 1 to 2, and the fixed build passes.
+  Windows pull and focus-last can still follow a window to another desktop.
+- On-screen Windows tests ran on Windows 11 26H2 (build 26300.10248) with two
+  displays. They found that the desktop backend did not recognize build 26300, so
+  moving or switching to a workspace on another desktop failed. Microsoft
+  KB5121794 says 24H2, 25H2 and 26H2 share identical system files, so 26300 now
+  uses the same backend, and `--desktop-only` passes. Passing runs: the full suite
+  (54 checks), `--gestures-only`, `--quick-only`, `--ux-only`, `--chooser-only`,
+  `--desktop-only`, `--position-only`, `--reuse-only`, `--hold-letter-only`,
+  `--hold-editor-only`, `--workspace-only`, `--workspace-slow`, `--firefox-only`
+  (21 checks), `--firefox-profile-lock` (22), `--firefox-extension-only` with and
+  without `--sync-e2e` (12), and `--chromium-only` (24).
+- `--fast-only` and `--hook-only` still fail on eight alternating app switches at
+  80 ms or less and on the injected Win+B cases. A `v0.1.8` build failed the same
+  steps with the same counts (two `--fast-only` runs and one `--hook-only` run
+  compared), so these are not 0.1.9 regressions. `--computer-tap-only` needs an
+  external key press and was not completed.
 - 2026-11-15 sync feedback follow-up: `npm run check`, all 476 JavaScript
   tests, and 231 Windows Rust tests passed; nine Rust tests are ignored. The
   local-mock and socket tests required loopback access outside the sandbox.
@@ -181,10 +257,10 @@ and hashes do not validate or identify a 0.1.9 package; build fresh artifacts.
 
 ## Remaining gates and next action
 
-1. Finish the private two-output KDE geometry, late-release and encrypted browser
-   fixtures, then verify physical displays, mixed scaling and activities as
-   available. Rebuild and validate Arch and Ubuntu packages from the resulting
-   clean identified revision; record hashes and exact KWin package versions.
+1. Verify physical KDE displays, mixed scaling and activities as available. The
+   Arch and Ubuntu packages tested on 2026-12-22 came from uncommitted source;
+   before publishing, confirm that the release commit has the same packaged files
+   or rebuild them. Record hashes and exact KWin package versions.
 2. Verify the new gestures and the existing recording/second Win+B flow with a
    physical Windows keyboard as required by `desktop/HOOK-HANDOFF.md`. An
    unusual mixed route in which an earlier hook hides the first key-up while a

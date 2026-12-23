@@ -86,6 +86,142 @@ def find_window(page):
     return None
 
 
+def kwin(method, *args):
+    return subprocess.check_output(["qdbus", "org.kde.KWin", "/KWin", f"org.kde.KWin.{method}", *map(str, args)], text=True).strip()
+
+
+def check_desktops(spawn):
+    """Real key presses only see and move windows on the current virtual desktop."""
+    app_id = "com.windowwarp.hold-smoke"
+    saved = invoke("get_config")
+    config = json.loads(json.dumps(saved))
+    config["settings"].update(holdDelayMs=500, holdTileEnabled=True, holdMode="radial")
+    target = {"appMatch": app_id, "enabled": True, "mainMonitorAction": "focus-last"}
+    config["bindings"] = [
+        {"label": "Desktop app", "shortcut": "Ctrl+Alt+Shift+L", "action": "pull-app", **target},
+        {"label": "Desktop cycle", "shortcut": "Ctrl+Alt+Shift+H", "action": "focus-app", **target},
+        {"label": "Desktop push", "shortcut": "Ctrl+Alt+Shift+U", "action": "push-right", "enabled": True},
+        {"label": "Desktop pull", "shortcut": "Ctrl+Alt+Shift+N", "action": "pull", "enabled": True},
+        {"label": "Desktop capture", "shortcut": "Ctrl+Alt+Shift+M", "action": "update-workspace", "enabled": True},
+    ]
+    app_key, cycle_key, push_key, pull_key, capture_key = 38, 35, 22, 49, 50
+
+    def desktop():
+        return int(kwin("currentDesktop"))
+
+    def go(number):
+        kwin("setCurrentDesktop", number)
+        wait(lambda: desktop() == number, f"desktop {number}")
+        time.sleep(.3)  # KWin activates that desktop's last window.
+
+    def window(process):
+        return next((w for w in invoke("get_windows") if w["pid"] == process.pid), None)
+
+    def active(process):
+        found = window(process)
+        return bool(found and found["active"])
+
+    def open_on(number, mode):
+        go(number)
+        process = spawn(mode)
+        wait(lambda: active(process), f"{mode} window on desktop {number}")
+        return process
+
+    # The same app is open on desktops 1 and 2. Desktop 1 also has another app
+    # in front, and desktop 3 is empty.
+    first, notes, second = open_on(1, "--hold"), open_on(1, "--workspace-single"), open_on(2, "--hold")
+    assert app_id in (window(first)["appId"], window(first)["desktopId"]), window(first)
+    invoke("save_config", {"config": config})
+    invoke("set_enabled", {"enabled": True})
+    with Input() as keys:
+        def press(code):
+            for key in (29, 56, 42, code):
+                keys.key(key, True)
+
+        def tap(code):
+            press(code)
+            time.sleep(.07)
+            keys.release()
+            time.sleep(.5)
+
+        go(1)
+        assert active(notes), "The other app must be in front before the shortcut"
+        tap(app_key)
+        assert (desktop(), active(first)) == (1, True), (desktop(), invoke("get_windows"))
+        tap(cycle_key)
+        assert (desktop(), active(first)) == (1, True), "Cycling must not leave the desktop"
+        go(2)
+        tap(app_key)
+        assert (desktop(), active(second)) == (2, True), (desktop(), invoke("get_windows"))
+        checks.append("app shortcuts choose the window on the current desktop, even when another desktop's was used last")
+
+        go(3)
+        before = [(window(p)["rect"], window(p)["minimized"]) for p in (first, second)]
+        for code in (app_key, cycle_key):
+            tap(code)
+            assert desktop() == 3, "A shortcut must not switch desktops"
+            assert not active(first) and not active(second)
+        assert before == [(window(p)["rect"], window(p)["minimized"]) for p in (first, second)]
+        checks.append("app shortcuts do nothing on a desktop without that app")
+
+        press(app_key)
+        time.sleep(1)
+        assert invoke("radial_view") is None, "The radial must not offer other desktops' windows"
+        keys.release()
+        time.sleep(.5)
+        assert desktop() == 3
+        go(1)
+        press(app_key)
+        view = wait(lambda: invoke("radial_view"), "app radial on desktop 1")
+        assert len(view["labels"]) == 1, view
+        keys.release()
+        wait(lambda: invoke("radial_view") is None, "app radial closes")
+        assert desktop() == 1
+        checks.append("holding an app shortcut lists only the current desktop's windows")
+
+        start = {}
+        for number, process in ((1, first), (2, second)):
+            go(number)
+            if not active(process):
+                tap(app_key)
+            assert active(process)
+            start[number] = window(process)["rect"]
+            tap(push_key)
+            wait(lambda: window(process)["rect"] != start[number], f"push on desktop {number}")
+        pushed = window(second)["rect"]
+        go(1)
+        tap(pull_key)
+        wait(lambda: window(first)["rect"] == start[1], "pull on desktop 1")
+        assert (desktop(), window(second)["rect"]) == (1, pushed), "Pull must leave the other desktop alone"
+        go(2)
+        tap(pull_key)
+        wait(lambda: window(second)["rect"] == start[2], "pull on desktop 2")
+        assert desktop() == 2
+        checks.append("pull brings back the window pushed on the current desktop")
+
+        for command in ("capture_workspace", "start_workspace_capture"):
+            pids = {item["window"]["pid"] for item in invoke(command, {"name": "Desktop 2"})["profile"]["items"]}
+            assert pids == {second.pid}, (command, pids)
+        tap(capture_key)
+        wait(lambda: evaluate("return !document.querySelector('#workspace-editor').hidden"), "capture draft")
+        assert evaluate("return document.querySelectorAll('.workspace-item').length") == 1, "The draft must only list this desktop"
+        evaluate("document.querySelector('#discard-workspace').click(); return true")
+        wait(lambda: evaluate("return document.querySelector('#workspace-editor').hidden"), "capture draft closes")
+        evaluate("document.querySelector('#show-shortcuts').click(); return true")
+        checks.append("workspace capture only includes the current desktop's windows")
+    for process in (first, notes, second):
+        process.terminate()
+        process.wait(timeout=5)
+    go(1)
+    invoke("set_enabled", {"enabled": False})
+    invoke("save_config", {"config": saved})
+    # Later steps save workspaces directly, so drop the list this page has read.
+    evaluate("location.reload(); return true")
+    time.sleep(1)
+    wait(lambda: evaluate("return !!document.querySelector('#toggle') && !document.querySelector('#toggle').disabled"), "editor reload")
+    invoke("set_enabled", {"enabled": True})
+
+
 with tempfile.TemporaryDirectory(prefix="warp-workspace-gestures-") as temporary, (output / "workspace-gestures.log").open("w") as log:
     environment = os.environ.copy()
     environment.update({"TAURI_WEBVIEW_AUTOMATION": "true", "TAURI_AUTOMATION": "true", "GDK_BACKEND": "wayland",
@@ -94,6 +230,7 @@ with tempfile.TemporaryDirectory(prefix="warp-workspace-gestures-") as temporary
         environment["WAYLAND_DEBUG"] = "client"
     driver = subprocess.Popen([driver_binary, f"--port={port}", "--host=127.0.0.1"], env=environment, stdout=log, stderr=log, start_new_session=True)
     fixture = None
+    spawned = []
     app_pid = None
     report = {"passed": False, "checks": checks}
     step = "start WebDriver and configure shortcuts"
@@ -122,6 +259,15 @@ with tempfile.TemporaryDirectory(prefix="warp-workspace-gestures-") as temporary
         app_pid = int(subprocess.check_output(["qdbus", "org.freedesktop.DBus", "/org/freedesktop/DBus",
             "org.freedesktop.DBus.GetConnectionUnixProcessID", "com.windowwarp.Control"], text=True).strip())
         report["appPid"] = app_pid
+        if "--desktops" in sys.argv[4:]:
+            step = "shortcuts stay on the current virtual desktop"
+
+            def spawn(mode):
+                process = subprocess.Popen([sys.executable, str(Path(__file__).with_name("live.py")), mode], env=environment, stdout=log, stderr=log)
+                spawned.append(process)
+                return process
+
+            check_desktops(spawn)
         step = "capture and move the owned workspace fixture"
         fixture = subprocess.Popen([sys.executable, str(Path(__file__).with_name("live.py")), "--workspace-single"], env=environment, stdout=log, stderr=log)
         owned = wait(lambda: next((w for w in invoke("get_windows") if w["pid"] == fixture.pid), None), "owned window")
@@ -275,7 +421,7 @@ with tempfile.TemporaryDirectory(prefix="warp-workspace-gestures-") as temporary
                 request("DELETE", f"/session/{session}")
             except Exception:
                 pass
-        for process in [fixture, driver]:
+        for process in [*spawned, fixture, driver]:
             if process and process.poll() is None:
                 if process is driver:
                     os.killpg(driver.pid, signal.SIGTERM)

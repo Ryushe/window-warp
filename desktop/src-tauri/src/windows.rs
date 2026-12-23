@@ -17,8 +17,11 @@ use windows_sys::Win32::{
 mod desktops;
 #[path = "windows_gestures.rs"]
 mod gestures;
+#[path = "windows_motion.rs"]
+mod motion;
 #[path = "windows_reserved.rs"]
 mod reserved;
+pub use motion::Workspace as WorkspaceMotion;
 
 #[derive(Clone, Copy)]
 struct Placement {
@@ -238,7 +241,24 @@ pub fn monitor_options(_: &AppHandle) -> Result<Vec<crate::MonitorOption>, Strin
             .collect())
     }
 }
+pub fn set_motion(_: &AppHandle, on: bool) {
+    motion::set_enabled(on);
+}
+pub fn workspace_motion(
+    _: &AppHandle,
+    windows: &[&crate::workspaces::WindowInfo],
+) -> WorkspaceMotion {
+    let all = unsafe { monitors() }.unwrap_or_default();
+    let targets = display_targets();
+    let areas: Vec<_> = windows
+        .iter()
+        .filter(|window| !window.minimized)
+        .filter_map(|window| saved_monitor(window, &all, &targets))
+        .collect();
+    motion::workspace(&areas)
+}
 unsafe fn place(hwnd: HWND, target: Rect, maximized: bool) -> Result<(), String> {
+    let flight = motion::before(hwnd as isize, target, maximized);
     if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
         ShowWindow(hwnd, SW_RESTORE);
     }
@@ -256,6 +276,9 @@ unsafe fn place(hwnd: HWND, target: Rect, maximized: bool) -> Result<(), String>
     }
     if maximized {
         ShowWindow(hwnd, SW_MAXIMIZE);
+    }
+    if let Some(flight) = flight {
+        flight.landed();
     }
     Ok(())
 }
@@ -1038,15 +1061,7 @@ unsafe fn restore_native(
         }
         let all = monitors()?;
         let targets = display_targets();
-        let target = all
-            .iter()
-            .find(|(id, _)| {
-                !saved.monitor_name.is_empty()
-                    && (monitor_identifier(*id, &targets).eq_ignore_ascii_case(&saved.monitor_name)
-                        || monitor_name(*id).eq_ignore_ascii_case(&saved.monitor_name))
-            })
-            .unwrap_or(&all[saved.monitor.saturating_sub(1).min(all.len() - 1)])
-            .1;
+        let target = saved_monitor(saved, &all, &targets).ok_or("No monitor is connected.")?;
         place(
             hwnd,
             relative(saved.rect, saved.work_area, target),
@@ -1057,6 +1072,30 @@ unsafe fn restore_native(
         }
         Ok(())
     }
+}
+
+/// The work area a saved window belongs to on the monitors connected now.
+fn saved_monitor(
+    saved: &crate::workspaces::WindowInfo,
+    all: &[(usize, Rect)],
+    targets: &HashMap<String, DisplayTarget>,
+) -> Option<Rect> {
+    let named = |id: usize| unsafe {
+        !saved.monitor_name.is_empty()
+            && (monitor_identifier(id, targets).eq_ignore_ascii_case(&saved.monitor_name)
+                || monitor_name(id).eq_ignore_ascii_case(&saved.monitor_name))
+    };
+    all.iter()
+        .find(|(id, _)| named(*id))
+        .or_else(|| {
+            all.get(
+                saved
+                    .monitor
+                    .saturating_sub(1)
+                    .min(all.len().saturating_sub(1)),
+            )
+        })
+        .map(|(_, area)| *area)
 }
 
 fn tile_rect(area: Rect, direction: &str) -> Rect {

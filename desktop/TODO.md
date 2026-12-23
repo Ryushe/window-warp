@@ -50,6 +50,12 @@
   behavior on Windows and mixed scaling and activities on KDE before release.
   Existing configurations can add the new sync actions in Shortcuts.
 
+## Firefox profile folder on Linux
+
+- Firefox 147 and later keep new Linux profiles in `~/.config/mozilla/firefox`
+  when `~/.mozilla` does not exist. `firefox::roots` does not search there yet, so
+  those profiles are missing from the profile list and from tab saving.
+
 ## KDE quick popup size
 
 - The KDE popup now retains its requested size in a private KWin session on
@@ -106,8 +112,6 @@ workspace. Keep it silent or lightly captioned, and do not include private
 window titles.
 
 ## Radial picker styles and live preview
-
-Optional: a short warp animation when a window is pushed, pulled, or tiled.
 
 The radial picker should have more than one look, and the look should follow
 the theme that is on. Settings gets a radial style choice so the user can

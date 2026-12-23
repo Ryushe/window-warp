@@ -22,6 +22,19 @@ dbus-run-session -- bash tests/kde/nested.sh "$PWD"
 
 This starts a separate KWin virtual framebuffer with two 1280×720 outputs, a separate D-Bus session, and temporary config/runtime directories. The active desktop's outputs and layout are unaffected. The compositor is stopped automatically; its logs remain in the printed temporary directory for diagnosis.
 
+On KWin 6.8 the runner leaves `KWIN_COMPOSE` unset, because the older `Q` value
+stops clients from committing frames and hides late placement changes. Set
+`WARP_KWIN_COMPOSE` to override it.
+
+The application tests refuse to start while Window Warp is running. To leave the
+user's copy running, give the test its own process and network namespaces:
+
+```sh
+bwrap --unshare-net --unshare-pid --dev-bind / / --proc /proc --die-with-parent -- \
+  bash tests/kde/nested.sh "$PWD" --quick-gui \
+  /absolute/path/to/window-warp /absolute/path/to/WebKitWebDriver ./quick-results
+```
+
 ## Actual desktop application UI
 
 Build the executable on Linux. A matching `WebKitWebDriver` is required; `prepare-driver.sh TEST_DIRECTORY` can download and extract the distribution's `webkit2gtk-driver` package into a test directory without root or a system-wide installation.
@@ -51,6 +64,27 @@ dbus-run-session -- bash tests/kde/nested.sh "$PWD" --workspace-gestures \
   /absolute/path/to/window-warp /absolute/path/to/WebKitWebDriver ./workspace-gesture-results
 ```
 
+Add `--desktops` to create three virtual desktops first and check, with real key
+presses, that app shortcuts, the hold radial, pull and capture stay on the current
+one.
+
+For the opening animation and its settings, use `--opening` with the same
+arguments. For the desktop animations, use `--motion`:
+
+```sh
+dbus-run-session -- bash tests/kde/nested.sh "$PWD" --motion \
+  /absolute/path/to/window-warp /absolute/path/to/WebKitWebDriver ./motion-results
+```
+
+It checks that the KWin effect and the light load only once animations are turned
+on, that the light
+takes no clicks or focus, that pushed and pulled windows land exactly, that a
+portal opens and closes with a workspace, and that turning animations off removes
+all of it. It needs Pillow and saves pictures of each animation. Animations run
+four times slower than normal so the pictures catch them; set `WARP_MOTION_PACE=1`
+for the real speed. Before Plasma 6 this run uses KWin's OpenGL compositor, since
+effects do not run in its software one.
+
 The native driver capabilities and automation environment variables match Tauri's [WebDriver implementation](https://github.com/tauri-apps/tauri/tree/dev/crates/tauri-driver/src).
 
 ### Firefox profiles and tabs
@@ -65,13 +99,14 @@ dbus-run-session -- bash tests/kde/nested.sh "$PWD" --gui \
 
 This creates temporary Firefox profiles and local HTML pages, captures real
 compressed session files, verifies existing-window reuse, and restores a new
-window with both URLs and the selected tab. A second profile with identical page
+window with both URLs in their saved order. Capture does not guess tabs from a
+window title, so the fixture attaches the saved session as the editor does. A second profile with identical page
 titles checks profile isolation. Only the fixture browser process groups are
 terminated afterward; existing browser profiles are not changed.
 
 Add `--browser-bridge-live` with `--firefox` to send synthetic extension
 snapshots for the real fixture window through the local bridge. It verifies that
-KWin window ownership updates only the corresponding workspace, an empty
+an unlinked window changes nothing, a linked window updates only its workspace, an empty
 snapshot preserves saved tabs, disabling live sharing rejects updates, and the
 browser can open Workspaces while shortcuts are paused. This does not replace a
 test with an installed Firefox extension.
@@ -292,12 +327,14 @@ The installed Debian/RPM desktop entry declares
 `X-KDE-Wayland-Interfaces=org_kde_kwin_fake_input` and an absolute executable path.
 A standalone development executable needs a matching desktop entry to center the
 pointer on Wayland. Never disable KWin's permission checks on the user's desktop.
+KWin 6.8 dropped this per-application check for ordinary clients and restricts
+only sandboxed ones, so `--pointer-denied` expects the pointer to move there.
 
 ### Timed retile acceptance
 
-Add `--retile` with `--hold` to verify native X/C and Super+X/C delivery after a
-push. The fixture checks changed focus, one-use consumption, an existing Super+C
-binding, Ctrl+X exclusion, expiry, consecutive-push renewal, pause/resume and an
+Add `--retile` with `--hold` to verify native X/C delivery after a push. The
+fixture checks changed focus, one-use consumption, an existing Super+C binding
+keeping its own action, Ctrl+X exclusion, expiry, consecutive-push renewal, pause/resume and an
 explicitly configured pause key taking precedence. It checks actual KGlobalAccel
 reservation cleanup after use and expiry. All targets belong to the fixture.
 
@@ -446,6 +483,21 @@ The separate `plasma6-firefox-overlap-ready` run still fails independent held
 chords, reproducing5.27's semantic-release limitation. Retain its failure receipt
 and validate that requirement after native companion integration; do not infer
 an overlap pass from the successful non-overlap suite.
+
+### KWin 6.8.4 application acceptance
+
+On 2026-12-22 these private two-output runs passed on Arch with KWin 6.8.4, each
+in its own process and network namespace as shown above:
+
+- `--workspace-gestures`, also with `--desktops` (13 checks), and `--quick-gui`
+- `--gui` with `--hold --pointer --retile --resume-held --reassign-native --radial
+  --import --tray` (50 checks)
+- `--gui` with `--hold --companion-loss` (23), `--hold --pointer-denied` (23) and
+  `--desktop-entry --dbus-desktop-entry --tray` (30)
+- `--gui` with `--firefox --browser-bridge-live` (24) and `--firefox
+  --firefox-tiles --overlap` (31)
+
+They do not cover a physical keyboard or display, mixed scaling, or Konsole.
 
 ### Native companion acceptance
 

@@ -24,7 +24,8 @@ fn for_build(build: u32, revision: u32) -> Backend {
         (22621, 1105..=2214) => Backend::Windows11Early,
         (22621, 2215..=3084) | (22631, 2506..=3084) => Backend::Windows11Mid,
         (22621 | 22631, 3085..) => Backend::Windows11Late,
-        (26100, 2605..) | (26200, _) => Backend::Windows11Current,
+        // 24H2, 25H2 and 26H2 run identical system files (Microsoft KB5121794).
+        (26100, 2605..) | (26200 | 26300, _) => Backend::Windows11Current,
         _ => Backend::Unsupported,
     }
 }
@@ -205,7 +206,8 @@ mod tests {
             (26100, 2604, Backend::Unsupported),
             (26100, 2605, Backend::Windows11Current),
             (26200, 9711, Backend::Windows11Current),
-            (26300, 0, Backend::Unsupported),
+            (26300, 10248, Backend::Windows11Current),
+            (26400, 0, Backend::Unsupported),
         ] {
             assert_eq!(for_build(build, revision), expected, "{build}.{revision}");
         }

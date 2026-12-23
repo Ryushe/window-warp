@@ -258,6 +258,7 @@
         if (!decision) choice.hidden = true;
         render();
         let stage = decision?.action || "check";
+        let flight = null;
         workspaceStage = stage;
         try {
             if (decision?.action === "go") {
@@ -281,9 +282,11 @@
             workspaceStage = stage;
             choice.hidden = true;
             message("Opening workspace…");
+            flight = window.WarpFlight?.watch(workspace.id, status);
             const restored = await native.core.invoke("restore_workspace", {id:workspace.id});
             if (!Array.isArray(restored)) throw new Error("Invalid workspace restore response");
             if (current() && !showRestoreResults(workspace, restored)) {
+                await flight?.landed();
                 if (results.hidden && !pendingRefresh) await hide();
                 else message(`Opened ${workspace.name}.${results.hidden ? "" : " Review earlier results below."}`);
             }
@@ -300,6 +303,7 @@
                 if (stage !== "check" || decision?.action === "move") appendResult(`${workspace.name}: ${messages[stage]}`);
             }
         } finally {
+            flight?.end();
             workspaceStage = null;
             finishOperation();
             if (current() && !refreshing) {

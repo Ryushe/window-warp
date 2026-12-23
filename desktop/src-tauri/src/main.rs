@@ -13,11 +13,14 @@ mod linux_control;
 #[cfg(target_os = "linux")]
 mod linux_gestures;
 #[cfg(target_os = "linux")]
+mod linux_motion;
+#[cfg(target_os = "linux")]
 mod linux_override;
 #[cfg(any(target_os = "linux", test))]
 mod linux_physical;
 #[cfg(target_os = "linux")]
 mod linux_pointer;
+mod motion;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
@@ -608,7 +611,7 @@ async fn firefox_sessions(profile_path: String) -> Result<Vec<firefox::Browser>,
 #[tauri::command]
 async fn capture_workspace(app: AppHandle, name: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let windows = platform::snapshot(&app)?;
+        let windows = platform::snapshot_current(&app)?;
         let store = workspaces::load(&app)?;
         let suggested = workspaces::best_match(&store.profiles, &windows);
         let mut profile = workspaces::capture(windows, name);
@@ -627,7 +630,7 @@ async fn start_workspace_capture(
     name: String,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let windows = platform::snapshot(&app)?;
+        let windows = platform::snapshot_current(&app)?;
         let store = workspaces::load(&app)?;
         let suggested = workspaces::best_match(&store.profiles, &windows);
         let mut profile = workspaces::capture(windows, name);
@@ -913,6 +916,8 @@ fn show_now(app: &AppHandle) {
             platform::raise_window(hwnd.0 as isize);
         }
         let _ = window.set_focus();
+        // The opening animation waits for this after a hidden start at sign-in.
+        let _ = window.emit("warp-shown", ());
         #[cfg(target_os = "linux")]
         {
             let app = app.clone();
@@ -1122,6 +1127,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            motion::set_motion,
             workspace_launcher::workspace_launcher_data,
             workspace_launcher::set_workspace_favorites,
             workspace_launcher::take_workspace_launcher_selection,

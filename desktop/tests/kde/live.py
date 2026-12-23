@@ -46,7 +46,8 @@ if len(sys.argv) > 1 and sys.argv[1] in ["--other", "--workspace", "--workspace-
         second_window.show()
     if sys.argv[1].startswith("--workspace") or sys.argv[1] in ["--hold", "--other"]:
         # A native fixture can outlive its caller if setup or a test fails.
-        QTimer.singleShot(60000, app.quit)
+        # The combined --hold checks take several minutes on a software renderer.
+        QTimer.singleShot(420000 if sys.argv[1] == "--hold" else 60000, app.quit)
     sys.exit(app.exec_())
 
 app.setApplicationName("WindowWarpSmoke")

@@ -753,4 +753,20 @@ async function init() {
     for (const key of THEME_KEYS) $("#theme-" + key)?.addEventListener("input", () => applyTheme("custom", currentThemeColors(), $("#theme-css").value));
     $("#theme-css")?.addEventListener("input", () => applyTheme($("#theme").value, currentThemeColors(), $("#theme-css").value));
 }
+{
+    const motion = window.WarpMotion;
+    const showMotion = () => {
+        const reduced = !!motion?.reduced;
+        $("#motion").checked = !!motion?.on;
+        $("#motion").disabled = reduced;
+        $("#motion-note").hidden = !reduced;
+        $("#play-opening").disabled = reduced || !$("#motion").checked;
+    };
+    // Windows moving across the desktop are animated outside this page.
+    const tellDesktop = () => { native?.core?.invoke?.("set_motion", {on:!!motion?.on && !motion.reduced})?.catch?.(() => {}); };
+    showMotion(); tellDesktop();
+    window.matchMedia?.("(prefers-reduced-motion: reduce)").addEventListener?.("change", () => { showMotion(); tellDesktop(); });
+    $("#motion").addEventListener("change", () => { motion?.set($("#motion").checked); showMotion(); tellDesktop(); });
+    $("#play-opening").addEventListener("click", () => window.WarpOpening?.open());
+}
 init();

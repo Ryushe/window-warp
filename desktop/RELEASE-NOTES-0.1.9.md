@@ -31,24 +31,37 @@ After opening a workspace with several saved browser tabs, check the selected
 tab. Window Warp keeps the saved tab order and reports that selection could not
 be verified; existing browser windows retain their current tabs when reused.
 
+**Beta: warp animations.** Turn them on under **Settings → Appearance** to try a
+portal when the app starts, a hold radial that blooms out of it, workspace windows
+that fly out of one on your desktop, and a trail of light behind windows you push
+or pull. They start turned off while they are being polished. Shortcuts do not
+wait for them, and they stay off when your system is set to reduce motion.
+
 The KDE shortcut popup keeps its intended size on the tested Plasma sessions.
+On KDE Wayland, the favorites radial stays under the pointer instead of jumping
+to the middle of the screen, and a window pushed to another screen right after
+you switch to it no longer snaps back.
+On KDE, each virtual desktop now keeps to itself: app shortcuts, the hold radial,
+pull and workspace capture only use windows on the desktop you are on, and app
+shortcuts no longer switch desktops. Windows shown on every desktop still count.
 The Linux build guide includes a local Arch package recipe and distribution-
 specific Debian build instructions. KWin companion packages must match the
 target KWin version.
 
 ## Windows
 
-Package availability and tested Windows versions will be added after validation.
-Microsoft Store availability follows certification.
+Install or update from the Microsoft Store. Availability follows certification.
+Moving windows to another desktop and switching to it now work on Windows 11 26H2.
+Tested on Windows 11 26H2 with two displays.
 
 ## KDE Plasma (Linux)
 
-- **Debian / Ubuntu / Linux Mint:** distribution, architecture, KWin version,
-  and download to be added for each package that passes installation and
-  upgrade testing. Cinnamon is a separate desktop and is not supported.
-- **Arch Linux:** architecture, KWin version, and download to be added after
-  installation and upgrade testing. A different KWin version needs a matching
-  companion build.
+- **Linux Mint 22.2, amd64:** the Debian package targets KDE Plasma 5 on
+  Wayland with KWin `4:5.27.11-0ubuntu3`. It is not a universal Linux package
+  and does not support Mint's Cinnamon desktop.
+- **Arch Linux, x86_64:** the package supports KDE Plasma 6.8.4 on Wayland and
+  was built against KWin `6.8.4-3`. Shortcuts stay paused on any other KWin
+  package, including other builds of 6.8.4; rebuild Window Warp for that version.
 - **Other distributions:** no tested package yet.
 
 ## Browser extensions

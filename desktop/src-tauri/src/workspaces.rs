@@ -582,6 +582,7 @@ pub fn restore(
         .any(|i| i.terminal.is_some())
         .then(crate::terminal::Capture::new);
     let mut results = Vec::new();
+    let opening = crate::motion::Opening::start(app, profile);
     for (index, item) in profile.items.iter().enumerate() {
         if cancelled.load(Ordering::Relaxed) {
             break;
@@ -655,7 +656,7 @@ pub fn restore(
                 let commands = if let Some(browser) = &item.browser {
                     // Keep the saved order. The selected tab cannot be
                     // confirmed until the extension window can be identified.
-                    browser.launch_commands(&item.launch, true)?
+                    browser.launch_commands(&browser_launch(item)?, true)?
                 } else if let Some(terminal) = &item.terminal {
                     vec![terminal.launch_command(&item.launch)?]
                 } else {
@@ -720,6 +721,7 @@ pub fn restore(
             target_identity = Some((target.id, target.pid));
             Ok(())
         })();
+        opening.item(index, result.is_ok());
         results.push(RestoreResult {
             label: item.label.clone(),
             restored: result.is_ok(),
@@ -730,6 +732,19 @@ pub fn restore(
         });
     }
     Ok(results)
+}
+
+/// Saved tabs need the browser's own executable. Capture records the desktop
+/// entry or packaged app instead when the browser has one.
+fn browser_launch(item: &WorkspaceItem) -> Result<LaunchSpec, String> {
+    if item.launch.kind == LaunchKind::Executable {
+        return Ok(item.launch.clone());
+    }
+    let mut item = item.clone();
+    // The captured process may be gone and its ID reused.
+    item.window.pid = 0;
+    crate::browser_bridge::configure_captured_browser_launch(&mut item)?;
+    Ok(item.launch)
 }
 
 fn check_restore_desktop(app: &AppHandle, expected: Option<&str>) -> Result<(), String> {
@@ -840,6 +855,41 @@ mod tests {
         current.tabs.pop();
         assert!(!same_browser_urls(&current, &saved));
     }
+    #[test]
+    fn saved_tabs_reopen_from_a_captured_desktop_entry_or_packaged_app() {
+        let program = std::env::current_exe().unwrap();
+        let program = program.to_string_lossy();
+        let mut captured = window("browser", "Example");
+        captured.path = program.to_string();
+        let mut saved = capture(vec![captured], "Browser".into()).items.remove(0);
+        saved.launch.new_window = true;
+        let browser = crate::firefox::Browser {
+            tabs: vec![crate::firefox::Tab {
+                url: "https://example.test/".into(),
+                title: String::new(),
+            }],
+            active_tab: 1,
+            ..Default::default()
+        };
+        for kind in [
+            LaunchKind::Executable,
+            LaunchKind::DesktopEntry,
+            LaunchKind::PackagedApp,
+        ] {
+            if kind != LaunchKind::Executable {
+                saved.launch.program = "browser.desktop".into();
+            }
+            saved.launch.kind = kind;
+            let launch = browser_launch(&saved).unwrap();
+            assert_eq!(launch.kind, LaunchKind::Executable);
+            assert_eq!(launch.program, program);
+            assert!(launch.new_window);
+            assert!(browser.launch_commands(&launch, true).is_ok());
+        }
+        // A sandboxed browser's path does not exist on the host.
+        saved.window.path = "/app/lib/firefox/firefox".into();
+        assert!(browser_launch(&saved).is_err());
+    }
     fn window(id: &str, title: &str) -> WindowInfo {
         WindowInfo {
             id: id.into(),
@@ -905,8 +955,16 @@ mod tests {
         use crate::firefox::BrowserKind;
         let mut profile = capture(vec![], "Review".into());
         profile.items = vec![
-            saved_browser_item("firefox", BrowserKind::Firefox, &["https://one.test/", "https://two.test/"]),
-            saved_browser_item("failed", BrowserKind::Chromium, &["https://one.test/", "https://two.test/"]),
+            saved_browser_item(
+                "firefox",
+                BrowserKind::Firefox,
+                &["https://one.test/", "https://two.test/"],
+            ),
+            saved_browser_item(
+                "failed",
+                BrowserKind::Chromium,
+                &["https://one.test/", "https://two.test/"],
+            ),
             saved_browser_item("single", BrowserKind::Chromium, &["https://one.test/"]),
         ];
         let result = |restored| RestoreResult {
@@ -918,7 +976,10 @@ mod tests {
             target: None,
         };
         assert_eq!(
-            browser_selections_needing_review(&profile, &[result(true), result(false), result(true)]),
+            browser_selections_needing_review(
+                &profile,
+                &[result(true), result(false), result(true)]
+            ),
             vec![0]
         );
     }
@@ -1092,7 +1153,10 @@ mod tests {
             "the existing selected tab stays selected"
         );
         assert_eq!(browser.profile_path, "target-profile");
-        assert_eq!(workspace.items[0].capture_note, "Review the launch command.");
+        assert_eq!(
+            workspace.items[0].capture_note,
+            "Review the launch command."
+        );
     }
 
     #[test]

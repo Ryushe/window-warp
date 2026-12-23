@@ -15,7 +15,9 @@ if [[ -z "$_kwin_package_version" ]]; then
 fi
 depends=('kwin' 'gcc-libs' 'glibc' 'gtk3' 'webkit2gtk-4.1'
          'libayatana-appindicator' 'qt6-tools' 'sqlite' 'util-linux')
-makedepends=('rust' 'cmake' 'ninja' 'extra-cmake-modules' 'pkgconf')
+# KWin 6.8's CMake package needs the Vulkan headers but Arch's kwin does not
+# depend on them.
+makedepends=('rust' 'cmake' 'ninja' 'extra-cmake-modules' 'pkgconf' 'vulkan-headers')
 install=window-warp.install
 source=()
 sha256sums=()
@@ -47,7 +49,14 @@ prepare() {
 build() {
     local desktop="$srcdir/project/desktop" kwin_version
     ensure_kwin_sdk
-    kwin_version=$(kwin_wayland --version | awk '{print $2}')
+    # Read the version from the package: containers and clean chroots can refuse
+    # to run kwin_wayland because of its file capability.
+    kwin_version=${_kwin_package_version#*:}
+    kwin_version=${kwin_version%-*}
+    if [[ ! "$kwin_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf 'Unrecognized KWin package version: %s\n' "$_kwin_package_version" >&2
+        return 1
+    fi
     CARGO_TARGET_DIR="$srcdir/cargo-target" cargo build --locked --release --features tauri/custom-protocol \
         --jobs "${CARGO_BUILD_JOBS:-2}" --manifest-path "$desktop/src-tauri/Cargo.toml"
     ensure_kwin_sdk

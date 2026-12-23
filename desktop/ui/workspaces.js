@@ -1604,6 +1604,7 @@
             const choice = card.querySelector(".workspace-open-choice"); choice.hidden = true;
             const status = card.querySelector(".workspace-card-status");
             setStatus(status, decision?.action === "move" ? "Moving…" : "Checking…");
+            let flight = null;
             try {
                 if (decision?.action === "go") {
                     await native.core.invoke("workspace_go_to_desktop", {workspaceId:profile.id, desktopId:decision.id});
@@ -1619,6 +1620,7 @@
                 }
                 select("#cancel-restore").hidden = false;
                 status.textContent = "Opening…";
+                flight = window.WarpFlight?.watch(profile.id, status);
                 const results = await native.core.invoke("restore_workspace", {id:profile.id});
                 results.filter(result => !result.restored || result.warning).forEach(result => {
                     const row = document.createElement("p");
@@ -1629,7 +1631,7 @@
                 });
                 setStatus(status, `Opened ${results.filter(r => r.restored).length} of ${profile.items.length} windows.${results.some(r => r.warning || !r.restored) ? " See details below." : ""}`, results.some(r => !r.restored));
                 await refreshWorkspaceLocations();
-            } finally { select("#cancel-restore").hidden = true; }
+            } finally { flight?.end(); select("#cancel-restore").hidden = true; }
         }, error => setStatus(card.querySelector(".workspace-card-status"), error, true));
     }
     function saveWorkspace(onSaved = null) {

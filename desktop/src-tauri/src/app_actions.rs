@@ -147,7 +147,7 @@ fn capture_workspace(app: &AppHandle, sequence: u64, notice_id: u64) -> Result<(
         return Ok(());
     }
     // Preserve the current desktop's windows before bringing Warp forward.
-    let windows = crate::platform::snapshot(app)?;
+    let windows = crate::platform::snapshot_current(app)?;
     if WORKSPACE_CAPTURE_SEQUENCE.load(Ordering::SeqCst) != sequence {
         return Ok(());
     }

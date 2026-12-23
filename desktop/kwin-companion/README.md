@@ -34,7 +34,8 @@ a way to change an already-running user's compositor search path.
 
 Exact source contracts used here: KWin 6.3.6 and 5.27.11 `input.cpp::addInputDevice`,
 `keyboard_input.cpp::processKey`, `globalshortcuts.cpp::processKey`, and the local
-KGlobalAccel component signal. The native fixture checks dispatch ordering and
+KGlobalAccel component signal. The unchanged module also builds against KWin 6.8.4
+and passes the same native fixture there. The fixture checks dispatch ordering and
 real captured identities. Plasma 5 uses the same lifecycle with the Qt5 adapter
 in `compat.h`, built against matching distro source/generated headers and libkwin.
 

@@ -63,6 +63,7 @@ watchShortcutPicker(document.querySelector(".quick-sheet"), (shortcut) => {
     clearConflict();
     recorded = shortcut;
     document.querySelector("#quick-entry").value = shortcut;
+    document.querySelector("#quick-entry").placeholder = shortcut ? "" : "Press a key";
     quickMessage("");
 });
 function showHint() {
@@ -140,6 +141,7 @@ async function openEditor(payload) {
     });
     configReady = ready;
     clearConflict();
+    window.WarpKeys?.reset(document.querySelector(".quick-sheet"));
     const windowInfo = payload?.window || null;
     previousWindow = windowInfo;
     const preset = typeof payload?.shortcut === "string" ? payload.shortcut : "";
